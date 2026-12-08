@@ -1,0 +1,222 @@
+# Alert rules for Acme Invest. Conventions:
+#   labels.severity: page   -> wakes someone up (customer impact now or imminent)
+#                    ticket -> next business day (budget slowly burning, capacity, hygiene)
+#   annotations.runbook_url: EVERY alert has one; an alert without a runbook is not ready to merge.
+# Routing (Alertmanager / Amazon Managed Prometheus alert manager) is keyed on severity and team.
+
+groups:
+  # ---------------------------------------------------------------------------------------------
+  # 1. SLO burn-rate alerts (symptom-based). 30-day SLO of 99.9% -> error budget = 0.1%.
+  #    burn rate = observed error ratio / budget ratio. Burn rate 1 spends the budget in exactly 30d.
+  #    Thresholds (from the multi-window, multi-burn-rate method in the Google SRE workbook):
+  #      14.4x over 1h  -> 2% of the monthly budget gone in one hour   -> page
+  #       6x   over 6h  -> 5% of the monthly budget gone in six hours  -> page
+  #       1x   over 3d  -> 10% of the budget gone in three days        -> ticket
+  #    The short window (1/12 of the long one) makes the alert RESET quickly once the problem stops.
+  # ---------------------------------------------------------------------------------------------
+  - name: acme-slo-burn
+    rules:
+      - alert: OrderPlacementErrorBudgetFastBurn
+        expr: |
+          slo:order_place_errors:ratio_rate1h > (14.4 * 0.001)
+          and
+          slo:order_place_errors:ratio_rate5m > (14.4 * 0.001)
+        labels:
+          severity: page
+          team: trading-core
+          slo: order-placement-availability
+        annotations:
+          summary: "Order placement is burning its error budget 14x too fast"
+          description: "5xx ratio on POST /orders is {{ $value | humanizePercentage }} (1h & 5m windows). At this rate the 30-day budget is gone in about 2 days."
+          runbook_url: https://runbooks.acme-invest.internal/order-service/error-budget-burn
+          dashboard: https://grafana.acme-invest.internal/d/order-service-overview
+
+      - alert: OrderPlacementErrorBudgetSlowBurn
+        expr: |
+          slo:order_place_errors:ratio_rate6h > (6 * 0.001)
+          and
+          slo:order_place_errors:ratio_rate30m > (6 * 0.001)
+        labels:
+          severity: page
+          team: trading-core
+          slo: order-placement-availability
+        annotations:
+          summary: "Order placement is burning its error budget 6x too fast"
+          description: "5xx ratio on POST /orders is {{ $value | humanizePercentage }} over 6h."
+          runbook_url: https://runbooks.acme-invest.internal/order-service/error-budget-burn
+
+      - alert: OrderPlacementErrorBudgetLeak
+        expr: |
+          slo:order_place_errors:ratio_rate3d > (1 * 0.001)
+          and
+          slo:order_place_errors:ratio_rate6h > (1 * 0.001)
+        labels:
+          severity: ticket
+          team: trading-core
+          slo: order-placement-availability
+        annotations:
+          summary: "Order placement error budget is steadily leaking"
+          runbook_url: https://runbooks.acme-invest.internal/order-service/error-budget-burn
+
+      # Latency SLO (99% <= 300 ms -> 1% budget). Same idea on the "slow requests" ratio.
+      - alert: OrderPlacementLatencyBudgetFastBurn
+        expr: |
+          slo:order_place_slow:ratio_rate1h > (14.4 * 0.01)
+          and
+          slo:order_place_slow:ratio_rate5m > (14.4 * 0.01)
+        labels:
+          severity: page
+          team: trading-core
+          slo: order-placement-latency
+        annotations:
+          summary: "More than {{ $value | humanizePercentage }} of order placements are slower than 300 ms"
+          runbook_url: https://runbooks.acme-invest.internal/order-service/latency
+
+  # ---------------------------------------------------------------------------------------------
+  # 2. Plain threshold alerts on golden signals, for services without a formal SLO yet.
+  # ---------------------------------------------------------------------------------------------
+  - name: acme-golden-signals
+    rules:
+      # The second clause ignores tiny traffic (1 error out of 3 requests at night is not 33% of anything).
+      - alert: PortfolioApiHighErrorRate
+        expr: |
+          sum(rate(http_server_requests_seconds_count{application="portfolio-service",outcome="SERVER_ERROR"}[5m]))
+          /
+          sum(rate(http_server_requests_seconds_count{application="portfolio-service"}[5m]))
+          > 0.02
+          and
+          sum(rate(http_server_requests_seconds_count{application="portfolio-service"}[5m])) > 1
+        for: 5m
+        labels:
+          severity: page
+          team: portfolio
+        annotations:
+          summary: "portfolio-service 5xx ratio above 2% for 5 minutes"
+          runbook_url: https://runbooks.acme-invest.internal/portfolio-service/high-error-rate
+
+      - alert: PortfolioApiHighLatencyP99
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le) (rate(http_server_requests_seconds_bucket{application="portfolio-service",uri="/accounts/{accountId}/positions"}[5m])))
+          > 0.5
+        for: 10m
+        labels:
+          severity: ticket
+          team: portfolio
+        annotations:
+          summary: "p99 latency of GET positions above 500 ms for 10 minutes"
+          runbook_url: https://runbooks.acme-invest.internal/portfolio-service/latency
+
+  # ---------------------------------------------------------------------------------------------
+  # 3. Asynchronous pipeline: Kafka consumers and the outbox. HTTP SLOs do NOT see these failures:
+  #    the API keeps answering 202 while fills silently stop being applied.
+  #    Broker-side lag metrics below assume kafka_exporter (labels consumergroup/topic/partition);
+  #    with MSK open monitoring or CloudWatch, adapt names (see cloudwatch-alarms.tf).
+  # ---------------------------------------------------------------------------------------------
+  - name: acme-async-pipeline
+    rules:
+      # Slow consumer: records ARE consumed but late. App-side metric from CorrelationIdRecordInterceptor.
+      - alert: FillsProcessedLate
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le) (rate(acme_kafka_record_age_seconds_bucket{application="order-service",topic="executions.v1"}[5m])))
+          > 5
+        for: 5m
+        labels:
+          severity: page
+          team: trading-core
+        annotations:
+          summary: "p99 age of fills when processed by order-service is above 5 s"
+          description: "Customers see orders stuck in ROUTED/PARTIALLY_FILLED. Check consumer lag, DB latency, rebalances."
+          runbook_url: https://runbooks.acme-invest.internal/order-service/consumer-lag
+
+      # Stuck consumer: lag present AND committed offset not moving. The record-age metric above
+      # goes SILENT in this case (nothing is consumed, so nothing is measured): this rule covers it.
+      - alert: ConsumerPartitionStuck
+        expr: |
+          (sum by (consumergroup, topic, partition) (kafka_consumergroup_lag{consumergroup="order-service",topic="executions.v1"}) > 0)
+          and on (consumergroup, topic, partition)
+          (sum by (consumergroup, topic, partition) (delta(kafka_consumergroup_current_offset{consumergroup="order-service",topic="executions.v1"}[10m])) == 0)
+        for: 5m
+        labels:
+          severity: page
+          team: trading-core
+        annotations:
+          summary: "order-service is not making progress on {{ $labels.topic }} partition {{ $labels.partition }}"
+          description: "Lag > 0 and no offset commit for 10+ minutes. Classic poison message or a hung listener thread."
+          runbook_url: https://runbooks.acme-invest.internal/order-service/consumer-lag
+
+      # Growing lag across the group: capacity problem rather than poison message.
+      - alert: ConsumerLagGrowing
+        expr: |
+          sum by (consumergroup, topic) (kafka_consumergroup_lag{consumergroup=~"order-service|portfolio-service"}) > 1000
+          and
+          sum by (consumergroup, topic) (deriv(kafka_consumergroup_lag{consumergroup=~"order-service|portfolio-service"}[15m])) > 0
+        for: 15m
+        labels:
+          severity: ticket
+          team: trading-core
+        annotations:
+          summary: "Lag of {{ $labels.consumergroup }} on {{ $labels.topic }} keeps growing"
+          runbook_url: https://runbooks.acme-invest.internal/order-service/consumer-lag
+
+      - alert: KafkaRecordsDeadLettered
+        expr: sum by (application, topic) (increase(acme_kafka_dead_lettered_total[10m])) > 0
+        labels:
+          severity: page          # a dead-lettered FILL is a customer order in the wrong state
+          team: trading-core
+        annotations:
+          summary: "{{ $value }} record(s) from {{ $labels.topic }} dead-lettered by {{ $labels.application }}"
+          runbook_url: https://runbooks.acme-invest.internal/order-service/dead-letter-replay
+
+      - alert: OutboxRelayLagging
+        expr: max by (application) (acme_outbox_oldest_age_seconds) > 60
+        for: 5m
+        labels:
+          severity: page
+          team: trading-core
+        annotations:
+          summary: "Oldest unpublished outbox event in {{ $labels.application }} is {{ $value | humanizeDuration }} old"
+          description: "Downstream services (execution, portfolio, notifications) are not receiving order events."
+          runbook_url: https://runbooks.acme-invest.internal/order-service/outbox-backlog
+
+  # ---------------------------------------------------------------------------------------------
+  # 4. Cause-based alerts: never page on their own; they explain a symptom alert or predict one.
+  # ---------------------------------------------------------------------------------------------
+  - name: acme-causes
+    rules:
+      - alert: HikariPoolSaturated
+        expr: max by (application, instance) (hikaricp_connections_pending) > 0
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Threads waiting for a DB connection on {{ $labels.instance }}"
+          description: "Pool exhausted. Look for long transactions, slow queries, or remote calls inside @Transactional."
+          runbook_url: https://runbooks.acme-invest.internal/common/db-pool-exhaustion
+
+      - alert: HikariConnectionTimeouts
+        expr: sum by (application) (increase(hikaricp_connections_timeout_total[5m])) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.application }} failed to obtain DB connections (requests failed)"
+          runbook_url: https://runbooks.acme-invest.internal/common/db-pool-exhaustion
+
+      - alert: JvmGcPressure
+        expr: sum by (application, instance) (rate(jvm_gc_pause_seconds_sum[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.instance }} spends over 10% of wall time in GC pauses"
+          runbook_url: https://runbooks.acme-invest.internal/common/jvm-memory
+
+      - alert: ScrapeTargetDown
+        expr: up{job=~"order-service|execution-service|portfolio-service|pricing-service"} == 0
+        for: 5m
+        labels:
+          severity: ticket   # pages come from the SLO alerts if users are actually affected
+        annotations:
+          summary: "Prometheus cannot scrape {{ $labels.instance }}: we are blind on it"
+          runbook_url: https://runbooks.acme-invest.internal/common/scrape-target-down

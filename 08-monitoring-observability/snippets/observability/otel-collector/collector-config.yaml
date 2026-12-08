@@ -1,0 +1,92 @@
+# OpenTelemetry / ADOT collector pipeline for Acme Invest services.
+# Shape of the config (receivers -> processors -> exporters) is standard OpenTelemetry Collector.
+# Component availability differs between the upstream "contrib" distribution and ADOT: check that
+# every component used here is included in the distribution and version you deploy.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+  # The app exposes metrics in Prometheus format on /actuator/prometheus; the sidecar scrapes it
+  # (pull, localhost only) and remote-writes to Amazon Managed Service for Prometheus (push).
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: order-service
+          scrape_interval: 30s
+          metrics_path: /actuator/prometheus
+          static_configs:
+            - targets: ["localhost:8081"]
+
+processors:
+  # Protects the collector (and the node) from OOM under a telemetry burst: refuse data instead.
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+
+  # Defence in depth for PII: even if a developer puts an email on a span, strip it here.
+  attributes/redact:
+    actions:
+      - key: enduser.email
+        action: delete
+      - key: http.request.header.authorization
+        action: delete
+      - key: user.iban
+        action: delete
+
+  # Tail sampling: decide AFTER the whole trace is seen. Keep every error and every slow trace,
+  # plus a small random share of the rest. Needs all spans of a trace on the same collector
+  # instance (load-balance by traceId in front of a gateway tier when you scale out), so in a
+  # real setup this processor lives in a central gateway tier, not in a per-pod sidecar.
+  # Tail sampling can only keep what the app exported: if you rely on it, raise the app's head
+  # sampling (management.tracing.sampling.probability) to 1.0 and let the collector drop.
+  tail_sampling:
+    decision_wait: 10s
+    policies:
+      - name: keep-errors
+        type: status_code
+        status_code: { status_codes: [ERROR] }
+      - name: keep-slow
+        type: latency
+        latency: { threshold_ms: 1000 }
+      - name: keep-order-rejections   # business-interesting traces
+        type: string_attribute
+        string_attribute: { key: acme.order.outcome, values: [REJECTED] }
+      - name: baseline
+        type: probabilistic
+        probabilistic: { sampling_percentage: 5 }
+
+  batch:
+    send_batch_size: 1024
+    timeout: 5s
+
+exporters:
+  # Traces to AWS X-Ray (the X-Ray console stays the UI; instrumentation is OpenTelemetry).
+  awsxray:
+    region: eu-west-1
+  # Metrics to Amazon Managed Service for Prometheus via remote write with SigV4 auth.
+  prometheusremotewrite:
+    endpoint: https://aps-workspaces.eu-west-1.amazonaws.com/workspaces/ws-EXAMPLE/api/v1/remote_write
+    auth:
+      authenticator: sigv4auth
+
+extensions:
+  sigv4auth:
+    region: eu-west-1
+  health_check: {}
+
+service:
+  extensions: [sigv4auth, health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/redact, tail_sampling, batch]
+      exporters: [awsxray]
+    metrics:
+      receivers: [prometheus, otlp]
+      processors: [memory_limiter, batch]
+      exporters: [prometheusremotewrite]

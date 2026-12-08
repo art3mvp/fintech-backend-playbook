@@ -1,0 +1,131 @@
+# order-service observability configuration (Spring Boot 3.5.x line; property names checked
+# against the 3.5 reference docs. Spring Boot 4 renames a few of them, see the README "Boot 4" box).
+#
+# Dependencies assumed:
+#   spring-boot-starter-web, spring-boot-starter-actuator, spring-boot-starter-aop (for @Observed),
+#   spring-kafka, micrometer-registry-prometheus,
+#   micrometer-tracing-bridge-otel, opentelemetry-exporter-otlp
+
+spring:
+  application:
+    name: order-service
+  threads:
+    virtual:
+      enabled: true
+  lifecycle:
+    # Upper bound per shutdown phase (web server drain, Kafka containers stop, ...).
+    # Must fit inside the Kubernetes terminationGracePeriodSeconds / ECS stopTimeout.
+    timeout-per-shutdown-phase: 25s
+  kafka:
+    template:
+      observation-enabled: true      # producer spans + "traceparent" header injected into records
+    listener:
+      observation-enabled: true      # consumer spans continue the producer's trace; MDC gets traceId
+    producer:
+      properties:
+        "[interceptor.classes]": com.acme.invest.common.correlation.CorrelationIdProducerInterceptor
+    consumer:
+      # ErrorHandlingDeserializer turns bad bytes into a DeserializationException the error handler
+      # can dead-letter, instead of an exception thrown inside poll() before any handler runs.
+      key-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        "[spring.deserializer.key.delegate.class]": org.apache.kafka.common.serialization.StringDeserializer
+        "[spring.deserializer.value.delegate.class]": org.springframework.kafka.support.serializer.JsonDeserializer
+
+server:
+  port: 8080
+  shutdown: graceful                 # default since Boot 3.4; explicit so nobody "optimises" it away
+  tomcat:
+    mbeanregistry:
+      enabled: true                  # needed for tomcat.threads.* metrics
+
+management:
+  server:
+    port: 8081                       # actuator on its own port: never routed through the public ALB
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus   # NOT env, heapdump, configprops, loggers on a public path
+  endpoint:
+    health:
+      show-details: when-authorized
+      show-components: always
+      probes:
+        enabled: true                # auto-enabled on Kubernetes; explicit for ECS/local
+        add-additional-paths: true   # /livez and /readyz also on the main port 8080
+      status:
+        order: DOWN,OUT_OF_SERVICE,DEGRADED,UNKNOWN,UP
+        http-mapping:
+          DEGRADED: 200              # degraded is informative, not a failure for HTTP checks
+      group:
+        liveness:
+          include: livenessState     # process-local ONLY. No db, no kafka, no downstream.
+        readiness:
+          include: readinessState,db # db: every request needs it and it is per-instance (own pool)
+        dependencies:                # for dashboards and humans: /actuator/health/dependencies
+          include: db,outbox,diskSpace
+          show-details: always
+  metrics:
+    tags:
+      # Common tags on every meter. Keep them low-cardinality and stable.
+      application: ${spring.application.name}
+      env: ${ACME_ENV:local}
+      region: ${AWS_REGION:eu-west-1}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true   # server-side histogram buckets -> aggregatable p99 in PromQL
+      slo:
+        http.server.requests: 100ms,300ms,1s   # explicit buckets matching the latency SLO thresholds
+      maximum-expected-value:
+        http.server.requests: 10s
+  observations:
+    annotations:
+      enabled: true                  # @Observed, @Timed, @Counted, @NewSpan (Boot 3.2+)
+    key-values:
+      env: ${ACME_ENV:local}         # low-cardinality key on every observation
+  tracing:
+    sampling:
+      probability: 0.1               # head sampling; Boot's default is 0.1. 1.0 in dev/staging.
+    propagation:
+      type: w3c                      # produce and consume W3C traceparent/tracestate
+    baggage:
+      # Alternative to the hand-written correlation-id filter/interceptors: W3C baggage propagated
+      # over HTTP and Kafka headers by the tracer, and copied into the MDC.
+      remote-fields: acme-channel
+      correlation:
+        fields: acme-channel
+  otlp:
+    tracing:
+      # Local OTel/ADOT collector (sidecar or DaemonSet). The app never talks to the vendor directly.
+      endpoint: http://localhost:4318/v1/traces
+  opentelemetry:
+    resource-attributes:
+      deployment.environment: ${ACME_ENV:local}
+      service.namespace: acme-invest
+
+logging:
+  structured:
+    format:
+      console: ecs                   # Boot 3.4+: JSON per line (ecs | gelf | logstash | custom class)
+    ecs:
+      service:
+        name: ${spring.application.name}
+        environment: ${ACME_ENV:local}
+        version: ${ACME_VERSION:dev}
+    json:
+      # Boot 3.4+: drop or rename members, add static ones.
+      add:
+        team: trading-core
+  level:
+    root: INFO
+    com.acme.invest: INFO
+    org.apache.kafka: WARN           # the client is very chatty at INFO (config dumps on every start)
+    org.springframework.kafka: INFO
+
+acme:
+  outbox:
+    monitor-interval: PT10S
+    health:
+      degraded-after: PT30S
+      down-after: PT5M

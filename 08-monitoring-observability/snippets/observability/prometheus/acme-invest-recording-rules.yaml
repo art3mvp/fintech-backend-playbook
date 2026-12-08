@@ -1,0 +1,64 @@
+# Recording rules: precompute SLIs so alert rules and dashboards stay cheap and consistent.
+# Metric names assume Micrometer's Prometheus naming (http.server.requests -> http_server_requests_seconds_*)
+# and the common tag "application" from management.metrics.tags.
+#
+# SLO used below (a design choice for Acme Invest, not a standard):
+#   "Order placement availability": 99.9% of POST /orders requests over 30 days do not fail with 5xx.
+#   "Order placement latency":      99% of POST /orders requests complete in <= 300 ms.
+# 4xx (validation errors, insufficient funds) are the CLIENT's outcome, not our failure: excluded.
+
+groups:
+  - name: acme-slo-order-placement
+    interval: 30s
+    rules:
+      # ---- Availability SLI: error ratio over several windows (needed by multi-window burn rate)
+      - record: slo:order_place_errors:ratio_rate5m
+        expr: |
+          sum(rate(http_server_requests_seconds_count{application="order-service",method="POST",uri="/orders",outcome="SERVER_ERROR"}[5m]))
+          /
+          sum(rate(http_server_requests_seconds_count{application="order-service",method="POST",uri="/orders"}[5m]))
+      - record: slo:order_place_errors:ratio_rate30m
+        expr: |
+          sum(rate(http_server_requests_seconds_count{application="order-service",method="POST",uri="/orders",outcome="SERVER_ERROR"}[30m]))
+          /
+          sum(rate(http_server_requests_seconds_count{application="order-service",method="POST",uri="/orders"}[30m]))
+      - record: slo:order_place_errors:ratio_rate1h
+        expr: |
+          sum(rate(http_server_requests_seconds_count{application="order-service",method="POST",uri="/orders",outcome="SERVER_ERROR"}[1h]))
+          /
+          sum(rate(http_server_requests_seconds_count{application="order-service",method="POST",uri="/orders"}[1h]))
+      - record: slo:order_place_errors:ratio_rate6h
+        expr: |
+          sum(rate(http_server_requests_seconds_count{application="order-service",method="POST",uri="/orders",outcome="SERVER_ERROR"}[6h]))
+          /
+          sum(rate(http_server_requests_seconds_count{application="order-service",method="POST",uri="/orders"}[6h]))
+      - record: slo:order_place_errors:ratio_rate3d
+        expr: |
+          sum(rate(http_server_requests_seconds_count{application="order-service",method="POST",uri="/orders",outcome="SERVER_ERROR"}[3d]))
+          /
+          sum(rate(http_server_requests_seconds_count{application="order-service",method="POST",uri="/orders"}[3d]))
+
+      # ---- Latency SLI as a ratio of "slow" requests, using the explicit 300 ms SLO bucket
+      # (management.metrics.distribution.slo.http.server.requests=100ms,300ms,1s guarantees the
+      # le="0.3" bucket exists). Ratio-based latency SLIs can be burn-rate alerted like errors;
+      # a p99 threshold cannot.
+      - record: slo:order_place_slow:ratio_rate5m
+        expr: |
+          1 - (
+            sum(rate(http_server_requests_seconds_bucket{application="order-service",method="POST",uri="/orders",le="0.3"}[5m]))
+            /
+            sum(rate(http_server_requests_seconds_count{application="order-service",method="POST",uri="/orders"}[5m]))
+          )
+      - record: slo:order_place_slow:ratio_rate1h
+        expr: |
+          1 - (
+            sum(rate(http_server_requests_seconds_bucket{application="order-service",method="POST",uri="/orders",le="0.3"}[1h]))
+            /
+            sum(rate(http_server_requests_seconds_count{application="order-service",method="POST",uri="/orders"}[1h]))
+          )
+
+      # ---- Convenience series for dashboards
+      - record: acme:http_server_requests:p99_5m
+        expr: |
+          histogram_quantile(0.99,
+            sum by (application, uri, method, le) (rate(http_server_requests_seconds_bucket[5m])))

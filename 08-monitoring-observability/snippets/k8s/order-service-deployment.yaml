@@ -1,0 +1,90 @@
+# EKS Deployment excerpt for order-service: probes, graceful shutdown and telemetry wiring.
+# Only the observability-relevant parts are shown.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-service
+  labels:
+    app.kubernetes.io/name: order-service
+    app.kubernetes.io/part-of: acme-invest
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: order-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: order-service
+        app.kubernetes.io/part-of: acme-invest
+      annotations:
+        # Used by a Prometheus/ADOT scrape config with kubernetes_sd; adapt to your setup.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8081"
+        prometheus.io/path: /actuator/prometheus
+    spec:
+      # Must be larger than: preStop sleep + spring.lifecycle.timeout-per-shutdown-phase (x phases
+      # that actually wait) + a margin. Otherwise SIGKILL cuts the drain short.
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: order-service
+          image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/order-service:1.42.0
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: management
+              containerPort: 8081
+          env:
+            - name: ACME_ENV
+              value: prod
+            - name: ACME_VERSION
+              value: "1.42.0"
+            - name: JAVA_TOOL_OPTIONS
+              # Size the heap from the container limit; leave room for metaspace, threads, direct buffers.
+              value: "-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
+          resources:
+            requests: { cpu: "1", memory: 1536Mi }
+            limits: { memory: 1536Mi }   # memory limit = request; no CPU limit to avoid throttling
+          # startupProbe: protects slow JVM start (JIT, Flyway, cache warm-up) from liveness kills.
+          # Liveness and readiness are not evaluated until it succeeds once.
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: management }
+            periodSeconds: 5
+            failureThreshold: 36        # up to 180 s to start
+          # livenessProbe: "is this JVM wedged beyond self-repair?" Restart fixes it.
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: management }
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # readinessProbe: "should this pod receive HTTP traffic right now?"
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: management }
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              # Endpoint removal from the Service/ALB target group is asynchronous. Sleeping before
+              # SIGTERM lets load balancers stop sending new requests BEFORE Tomcat stops accepting.
+              # (Kubernetes 1.30+ also supports a native "sleep" action; exec requires a shell in the image.)
+              exec:
+                command: ["sh", "-c", "sleep 10"]
+        # Optional: ADOT collector as a sidecar. A DaemonSet or a central gateway is the
+        # alternative; the app only ever sends OTLP to localhost:4317/4318.
+        - name: adot-collector
+          image: public.ecr.aws/aws-observability/aws-otel-collector:latest   # pin a version in real life
+          args: ["--config=/etc/otel/config.yaml"]
+          ports:
+            - containerPort: 4317
+            - containerPort: 4318
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          volumeMounts:
+            - name: otel-config
+              mountPath: /etc/otel
+      volumes:
+        - name: otel-config
+          configMap:
+            name: order-service-otel-collector

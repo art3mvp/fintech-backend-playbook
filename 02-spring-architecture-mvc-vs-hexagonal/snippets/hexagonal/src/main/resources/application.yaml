@@ -1,0 +1,26 @@
+spring:
+  application:
+    name: order-service
+  jpa:
+    open-in-view: false            # no lazy loading from controllers; forces explicit mapping in adapters
+    hibernate:
+      ddl-auto: validate           # schema is owned by Flyway, Hibernate only checks it
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: all                    # wait for all in-sync replicas
+      properties:
+        enable.idempotence: true   # no duplicates from producer retries
+        spring.json.add.type.headers: false  # do not leak Java class names to other services
+
+acme:
+  orders:
+    events:
+      delivery: outbox             # outbox | direct-kafka  (selects the OrderEventPublisher adapter)
+  downstream:
+    portfolio-base-url: http://portfolio-service:8080
+    pricing-base-url: http://pricing-service:8080
+    connect-timeout: 500ms
+    read-timeout: 2s

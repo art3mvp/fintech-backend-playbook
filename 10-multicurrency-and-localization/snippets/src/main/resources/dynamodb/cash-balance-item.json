@@ -1,0 +1,26 @@
+{
+  "pk": {
+    "S": "ACCOUNT#7f3c9a52-2a0e-4d55-9a8e-2c1f5f0b6d11"
+  },
+  "sk": {
+    "S": "CASH#EUR"
+  },
+  "currency": {
+    "S": "EUR"
+  },
+  "amount": {
+    "N": "1250.50"
+  },
+  "amountText": {
+    "S": "1250.50"
+  },
+  "country": {
+    "S": "DE"
+  },
+  "updatedAt": {
+    "S": "2026-03-09T14:00:05Z"
+  },
+  "version": {
+    "N": "42"
+  }
+}

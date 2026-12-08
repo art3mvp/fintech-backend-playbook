@@ -1,0 +1,19 @@
+# order-service (excerpt): i18n + per-country market configuration
+spring:
+  messages:
+    basename: i18n/messages          # classpath:i18n/messages*.properties
+    encoding: UTF-8                  # Boot's default, stated explicitly because translators edit these files
+    fallback-to-system-locale: false # unknown locale -> messages.properties, NOT the JVM default locale
+    always-use-message-format: true  # otherwise messages WITHOUT args skip MessageFormat and "can''t" stays doubled
+    use-code-as-default-message: false  # a missing key should fail loudly in tests, not leak "error.X.title"
+
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false   # ISO-8601 strings with offset, never epoch numbers
+    deserialization:
+      use-big-decimal-for-floats: true   # if a client sends a JSON number, never go through double
+    generator:
+      write-bigdecimal-as-plain: true    # 1E+3 -> 1000
+
+  config:
+    import: classpath:markets.yaml

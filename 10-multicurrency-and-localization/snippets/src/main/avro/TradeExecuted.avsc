@@ -1,0 +1,30 @@
+{
+  "type": "record",
+  "name": "TradeExecuted",
+  "namespace": "com.acme.invest.events.v1",
+  "doc": "Published on executions.v1. Key = accountId (per-account ordering). Money = decimal + ISO 4217 code.",
+  "fields": [
+    { "name": "tradeId",   "type": { "type": "string", "logicalType": "uuid" } },
+    { "name": "orderId",   "type": { "type": "string", "logicalType": "uuid" } },
+    { "name": "accountId", "type": { "type": "string", "logicalType": "uuid" } },
+    { "name": "country",   "type": "string", "doc": "ISO 3166-1 alpha-2 of the account's booking country (GB, DE, ES)." },
+    { "name": "isin",      "type": "string" },
+    { "name": "side",      "type": { "type": "enum", "name": "Side", "symbols": ["BUY", "SELL"] } },
+    { "name": "quantity",  "type": { "type": "bytes", "logicalType": "decimal", "precision": 20, "scale": 8 },
+      "doc": "Fractional shares need decimals; scale is FIXED per field in Avro, so pick the max you will ever need." },
+    { "name": "price",     "type": { "type": "bytes", "logicalType": "decimal", "precision": 20, "scale": 8 } },
+    { "name": "priceCurrency", "type": "string", "doc": "ISO 4217, e.g. USD. Separate field: Avro decimal carries no unit." },
+    { "name": "consideration", "type": {
+        "type": "record", "name": "Money",
+        "fields": [
+          { "name": "amount",   "type": { "type": "bytes", "logicalType": "decimal", "precision": 19, "scale": 4 } },
+          { "name": "currency", "type": "string" }
+        ] } },
+    { "name": "fxConversionId", "type": ["null", { "type": "string", "logicalType": "uuid" }], "default": null,
+      "doc": "Set when the trade was funded from another currency wallet; points to the stored conversion." },
+    { "name": "fxSnapshotId",   "type": ["null", "string"], "default": null },
+    { "name": "executedAt", "type": { "type": "long", "logicalType": "timestamp-micros" }, "doc": "UTC instant." },
+    { "name": "tradeDate",  "type": { "type": "int", "logicalType": "date" }, "doc": "Venue-local business date." },
+    { "name": "settlementDate", "type": { "type": "int", "logicalType": "date" } }
+  ]
+}

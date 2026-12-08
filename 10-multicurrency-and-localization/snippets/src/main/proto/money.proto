@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package acme.invest.v1;
+
+option java_multiple_files = true;
+option java_package = "com.acme.invest.proto.v1";
+
+// Option A: Google's well-known API type google.type.Money (googleapis common protos):
+//   string currency_code = 1;  // ISO 4217
+//   int64  units = 2;          // whole units
+//   int32  nanos = 3;          // 10^-9 units; same sign as units. EUR -1.75 = units -1, nanos -750000000
+// Good for cash (9 decimals cover every currency), awkward to read and to do arithmetic with.
+import "google/type/money.proto";
+
+// Option B: decimal as a string, the same contract as the REST API. Easy to read, exact, any precision.
+message DecimalMoney {
+  string amount = 1;         // "1250.50" - plain decimal string, no exponent, scale = currency minor units
+  string currency_code = 2;  // ISO 4217
+}
+
+message CashMovement {
+  string movement_id = 1;
+  string account_id = 2;
+  google.type.Money amount = 3;   // option A
+  DecimalMoney amount_v2 = 4;     // option B (pick one in a real schema)
+  string fx_snapshot_id = 5;
+}

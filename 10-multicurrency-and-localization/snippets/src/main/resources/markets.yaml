@@ -1,0 +1,39 @@
+# Per-country product configuration, bound to MarketRulesProperties.
+# Country keys are ISO 3166-1 alpha-2 (GB, not UK). Values marked "illustrative" are examples to show the
+# SHAPE of the configuration; tax and regulatory values must come from compliance and be re-checked.
+acme:
+  markets:
+    countries:
+      GB:
+        default-currency: GBP
+        default-locale: en-GB
+        statement-zone: Europe/London
+        data-region: eu-west-2           # where this country's customer data lives (AWS London)
+        products: [STOCKS, ETFS, ISA_STOCKS_AND_SHARES, GENERAL_INVESTMENT_ACCOUNT]
+        fractional-shares: true
+        kyc-document-types: [PASSPORT, UK_DRIVING_LICENCE]
+        fx-markup-bps: 15                # illustrative
+        tax-wrappers:
+          ISA_STOCKS_AND_SHARES:
+            annual-allowance: 20000.00   # GBP, per tax year (6 April - 5 April); verify yearly
+            tax-year-start: "04-06"      # MM-dd; UK tax year starts 6 April
+      DE:
+        default-currency: EUR
+        default-locale: de-DE
+        statement-zone: Europe/Berlin
+        data-region: eu-central-1
+        products: [STOCKS, ETFS, ETF_SAVINGS_PLAN]
+        fractional-shares: true
+        kyc-document-types: [PASSPORT, NATIONAL_ID_CARD]
+        fx-markup-bps: 15
+        tax-wrappers: {}
+      ES:
+        default-currency: EUR
+        default-locale: es-ES
+        statement-zone: Europe/Madrid
+        data-region: eu-south-2
+        products: [STOCKS, ETFS]
+        fractional-shares: false         # e.g. switched off while a legal review is pending
+        kyc-document-types: [DNI, NIE, PASSPORT]
+        fx-markup-bps: 20
+        tax-wrappers: {}

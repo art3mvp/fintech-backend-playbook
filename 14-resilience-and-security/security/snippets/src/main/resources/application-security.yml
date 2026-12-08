@@ -1,0 +1,50 @@
+# order-service security-relevant configuration (Spring Boot 3.x).
+
+spring:
+  config:
+    # Spring Cloud AWS 3.x (io.awspring.cloud:spring-cloud-aws-starter-secrets-manager).
+    # The secret "acme/order-service/market-data" is JSON: {"acme.partners.market-data.api-key":"..."}.
+    # No "optional:" prefix on purpose: if the secret cannot be read, startup fails loudly.
+    # The app reads it with its own IAM role (EKS Pod Identity / IRSA, or the ECS task role): no static AWS keys.
+    import: aws-secretsmanager:acme/order-service/market-data
+  cloud:
+    aws:
+      secretsmanager:
+        reload:
+          strategy: refresh            # pick up rotated values without redeploying (needs actuator + spring-cloud-context)
+          period: 5m
+  datasource:
+    # Database credentials: prefer short-lived IAM database authentication tokens or a rotated secret;
+    # never a long-lived password in this file.
+    url: jdbc:postgresql://orders.cluster-xxxx.eu-west-1.rds.amazonaws.com:5432/orders?sslmode=verify-full
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true # mass assignment: reject unexpected fields instead of ignoring them
+
+server:
+  forward-headers-strategy: native     # trust X-Forwarded-* only because the ALB in front of us sets them
+  error:
+    include-stacktrace: never          # no stack traces to clients (information disclosure)
+    include-message: never
+
+acme:
+  partners:
+    market-data:
+      base-url: https://api.marketdata.example.com
+  security:
+    jwt:
+      issuer: https://login.acme-invest.example/realms/customers
+      jwks-uri: https://login.acme-invest.example/realms/customers/protocol/openid-connect/certs
+      audience: order-api
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus  # never expose env, heapdump, configprops publicly: they leak secrets
+  server:
+    port: 8081                           # actuator on a separate port, not routed through the public ALB
+
+logging:
+  level:
+    org.springframework.security: INFO   # DEBUG logs can include token details; never in production

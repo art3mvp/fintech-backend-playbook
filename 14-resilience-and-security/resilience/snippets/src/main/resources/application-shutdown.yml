@@ -1,0 +1,50 @@
+# Graceful shutdown + probes for order-service on Kubernetes (EKS). Spring Boot 3.x.
+#
+# Sequence on a rolling deploy (pod receives SIGTERM):
+#   1. preStop hook sleeps (see deploy/order-service-deployment.yaml) while endpoints/load balancers
+#      stop routing new traffic to this pod. Without it, requests still arrive after we stop accepting.
+#   2. Spring starts shutdown: readiness goes OUT_OF_SERVICE, the web server stops accepting new
+#      connections and waits for in-flight requests, up to timeout-per-shutdown-phase.
+#   3. SmartLifecycle beans stop in phases: Kafka listener containers finish the current batch and
+#      commit offsets, schedulers stop, then connection pools close.
+#   4. Kubernetes SIGKILLs the pod after terminationGracePeriodSeconds, whatever state it is in.
+#   Rule: preStop sleep + (phases x timeout-per-shutdown-phase) < terminationGracePeriodSeconds.
+
+server:
+  # The Boot 3.4+ reference documents graceful shutdown as enabled by default; stating it explicitly
+  # documents intent and protects you on older 3.x versions where it was opt-in.
+  shutdown: graceful
+
+spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 20s     # max wait for in-flight HTTP requests / listener batches per phase
+  threads:
+    virtual:
+      enabled: true                     # Java 21: blocking I/O on virtual threads (Boot 3.2+)
+  kafka:
+    listener:
+      ack-mode: record                  # commit after each processed record: minimal redelivery on shutdown
+    consumer:
+      enable-auto-commit: false
+      properties:
+        # Static membership would also avoid a rebalance storm on rolling restarts; consider
+        # group.instance.id per pod. Check the Kafka docs for its interaction with session.timeout.ms.
+        max.poll.records: 100
+
+management:
+  endpoint:
+    health:
+      probes:
+        enabled: true                   # exposes /actuator/health/liveness and /actuator/health/readiness
+      group:
+        readiness:
+          # Readiness = "can I serve traffic?" Include our own DB because without it we cannot take orders.
+          # Do NOT include downstream services (pricing, execution): if they are down every pod would go
+          # unready at once and the outage would spread to endpoints that still work (cancel, positions).
+          include: readinessState,db
+        liveness:
+          include: livenessState        # liveness only checks the process itself; never external deps
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus

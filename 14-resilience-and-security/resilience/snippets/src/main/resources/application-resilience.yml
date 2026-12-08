@@ -1,0 +1,109 @@
+# order-service: resilience settings for outbound calls.
+# Dependencies: io.github.resilience4j:resilience4j-spring-boot3, spring-boot-starter-aop, spring-boot-starter-actuator.
+#
+# Default aspect order (outermost first): Retry ( CircuitBreaker ( RateLimiter ( TimeLimiter ( Bulkhead ( call ) ) ) ) )
+# Consequences worth saying out loud:
+#  - Each retry attempt goes through the circuit breaker, so failed attempts count towards opening it,
+#    and once it is OPEN the retry gets CallNotPermittedException immediately (which we do not retry).
+#  - The time limiter applies per attempt, not to the whole retry sequence. Total worst case is roughly
+#    maxAttempts * timeoutDuration + sum(backoff delays). Keep that under the caller's own timeout.
+
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        registerHealthIndicator: false       # do NOT let a downstream outage make our own readiness fail (cascades restarts)
+        slidingWindowType: COUNT_BASED
+        slidingWindowSize: 50                # last 50 calls
+        minimumNumberOfCalls: 20             # avoid opening on 2 failures out of 3 at low traffic
+        failureRateThreshold: 50             # % of failed calls that opens the breaker
+        slowCallDurationThreshold: 800ms     # a call slower than this counts as "slow"
+        slowCallRateThreshold: 80            # % of slow calls that also opens it (latency is a failure too)
+        waitDurationInOpenState: 10s         # how long to fail fast before probing
+        permittedNumberOfCallsInHalfOpenState: 5
+        automaticTransitionFromOpenToHalfOpenEnabled: true
+        recordExceptions:
+          - java.io.IOException
+          - java.util.concurrent.TimeoutException
+          - org.springframework.web.client.HttpServerErrorException
+          - org.springframework.web.client.ResourceAccessException
+        ignoreExceptions:
+          # A 4xx is the dependency working correctly and saying "no": it must not open the breaker.
+          - org.springframework.web.client.HttpClientErrorException
+    instances:
+      pricing:
+        baseConfig: default
+      execution:
+        baseConfig: default
+        failureRateThreshold: 30             # order routing is critical: trip earlier and surface the outage
+
+  retry:
+    configs:
+      default:
+        maxAttempts: 3                       # total attempts including the first one
+        waitDuration: 100ms
+        enableExponentialBackoff: true
+        exponentialBackoffMultiplier: 2
+        exponentialMaxWaitDuration: 1s
+        enableRandomizedWait: true           # combined with exponential backoff = exponential random backoff (jitter)
+        randomizedWaitFactor: 0.5
+        retryExceptions:
+          - java.io.IOException
+          - java.util.concurrent.TimeoutException
+          - org.springframework.web.client.ResourceAccessException
+          - org.springframework.web.client.HttpServerErrorException$ServiceUnavailable
+          - org.springframework.web.client.HttpServerErrorException$GatewayTimeout
+        ignoreExceptions:
+          - org.springframework.web.client.HttpClientErrorException
+          - io.github.resilience4j.circuitbreaker.CallNotPermittedException  # breaker is open: retrying is pointless
+    instances:
+      pricing:
+        baseConfig: default
+      execution:
+        baseConfig: default
+        maxAttempts: 2                       # only safe because every routing call carries an Idempotency-Key
+
+  timelimiter:
+    instances:
+      pricing:
+        timeoutDuration: 300ms               # per attempt; pricing p99 + headroom, well under the 2s API budget
+        cancelRunningFuture: true
+      execution:
+        timeoutDuration: 1500ms
+        cancelRunningFuture: true
+
+  thread-pool-bulkhead:
+    instances:
+      pricing:
+        coreThreadPoolSize: 8
+        maxThreadPoolSize: 16
+        queueCapacity: 20                    # small queue: queueing is hidden latency; reject early instead
+      execution:
+        coreThreadPoolSize: 8
+        maxThreadPoolSize: 8
+        queueCapacity: 10
+
+  bulkhead:                                  # semaphore bulkhead for synchronous callers
+    instances:
+      notification:
+        maxConcurrentCalls: 10
+        maxWaitDuration: 0                   # do not wait for a permit: notifications are never worth blocking for
+
+# Transport-level timeouts. The time limiter cancels the future, but the socket must also give up,
+# otherwise threads and connections leak. Always set both connect and read timeouts.
+acme:
+  clients:
+    pricing:
+      base-url: http://pricing-service.internal
+      connect-timeout: 200ms
+      read-timeout: 250ms
+    execution:
+      base-url: http://execution-service.internal
+      connect-timeout: 200ms
+      read-timeout: 1200ms
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,circuitbreakers,retries

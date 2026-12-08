@@ -1,0 +1,191 @@
+# order-service CI/CD (Git flow mapping)
+#
+#   pull_request (any target)  -> build, unit + integration tests (Testcontainers), SAST, dependency scan
+#   push develop               -> ... + build image once (tag sha-<commit>) -> deploy to dev
+#   push release/** | hotfix/**-> ... + build image once                    -> deploy to staging (release candidate)
+#   tag vX.Y.Z on main         -> release.yml promotes the SAME image to prod (manual approval)
+#
+# Trunk-based variant: trigger on main only and chain dev -> staging -> production here.
+#
+# Action major versions move (checkout, setup-java, upload-artifact...): check each action's
+# releases page for the current major before copying this file.
+# SUPPLY CHAIN: third-party actions are referenced by major tag for readability. In a real repo pin
+# every action to a full 40-char commit SHA (with the tag in a comment) and let Dependabot/Renovate
+# bump it. Tags are mutable: in March 2026 most tags of a popular scanner action were force-pushed
+# to credential-stealing commits; SHA-pinned workflows were not affected.
+name: ci-cd
+
+on:
+  pull_request:
+  push:
+    branches: [develop, 'release/**', 'hotfix/**']
+
+# Least privilege by default; jobs widen it only where needed.
+permissions:
+  contents: read
+
+# One run per ref; a newer push to the same PR cancels the old run.
+# Never cancel deploys mid-flight on long-lived branches: only cancel for PRs.
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  JAVA_VERSION: '21'
+  AWS_REGION: eu-west-1
+  ECR_REPOSITORY: acme-invest/order-service
+
+jobs:
+  build-test:
+    name: Build and test
+    runs-on: ubuntu-latest            # GitHub-hosted Ubuntu runners have Docker, which Testcontainers needs
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0              # full history: needed by tools that read tags (versioning, Sonar blame)
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven                # caches ~/.m2/repository keyed on the hash of all pom.xml files
+
+      # verify = compile + unit tests (surefire) + integration tests (failsafe, *IT.java)
+      # The ITs start Postgres and Kafka with Testcontainers; no services: block needed.
+      # -B batch mode, --no-transfer-progress keeps logs readable.
+      - name: Maven verify
+        run: ./mvnw -B --no-transfer-progress verify -Pci
+        env:
+          TESTCONTAINERS_RYUK_DISABLED: 'false'   # keep Ryuk on: it removes containers if the JVM dies
+
+      - name: Publish test reports
+        if: always()                  # also upload when tests failed: that is when you need them
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            target/surefire-reports/
+            target/failsafe-reports/
+          retention-days: 14
+
+      # Hand the jar to the image job so the image contains exactly what was tested.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-jar
+          path: target/order-service-*.jar
+          retention-days: 7
+
+  sast:
+    name: SAST (CodeQL)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write          # upload results to the code scanning tab
+    steps:
+      - uses: actions/checkout@v5
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: java-kotlin
+          build-mode: none            # Java-only analysis without a build; use autobuild/manual if Kotlin is present
+          queries: security-extended
+      - uses: github/codeql-action/analyze@v4
+
+  dependency-scan:
+    name: Dependency scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write            # dependency-review comments the summary on the PR
+    steps:
+      - uses: actions/checkout@v5
+
+      # On PRs: block newly introduced vulnerable or disallowed-licence dependencies (diff-based, fast).
+      - name: Dependency review (PR only)
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+          # Licence policy can be enforced here too (see the action's README for the current options).
+          comment-summary-in-pr: on-failure
+
+      # On branch pushes: full scan of the resolved dependency tree (catches CVEs published since merge).
+      # OWASP Dependency-Check needs an NVD API key to download data at a reasonable rate.
+      - uses: actions/setup-java@v5
+        if: github.event_name == 'push'
+        with: { distribution: temurin, java-version: '21', cache: maven }
+      - name: OWASP Dependency-Check
+        if: github.event_name == 'push'
+        env:
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}    # via env, never interpolated into the script text
+        run: >
+          ./mvnw -B --no-transfer-progress
+          org.owasp:dependency-check-maven:check
+          -DfailBuildOnCVSS=7
+          -DnvdApiKey="$NVD_API_KEY"
+
+  image:
+    name: Build and push image
+    if: github.event_name == 'push'   # PRs never publish artefacts
+    needs: [build-test, sast, dependency-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write                 # OIDC: short-lived AWS credentials, no access keys stored in GitHub
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { name: app-jar, path: target }
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}   # IAM role trusting this repo's OIDC subject
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # Tag = commit SHA (immutable identity). No "latest", no branch-name tags: the repo has
+      # tag immutability ON, so a tag can never be overwritten to point at different bits.
+      - name: Build and push
+        id: push
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:sha-$GITHUB_SHA"
+          docker build \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t "$IMAGE" .
+          docker push "$IMAGE"
+          # Deploy by DIGEST: even a tag could be retargeted in a misconfigured registry; a digest cannot.
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE")
+          echo "image=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Pushed $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+      # Image vulnerability scanning: ECR enhanced scanning (or a scanner step pinned by SHA) on push.
+
+  deploy-dev:
+    if: github.ref == 'refs/heads/develop'
+    needs: image
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      environment: dev
+      image: ${{ needs.image.outputs.image }}
+    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
+
+  deploy-staging:
+    if: startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/hotfix/')
+    needs: image
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      environment: staging
+      image: ${{ needs.image.outputs.image }}
+    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write

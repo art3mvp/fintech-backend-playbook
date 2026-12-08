@@ -1,0 +1,95 @@
+# Reusable deploy workflow: the ONLY place that knows how to deploy order-service.
+# Callers (ci-cd.yml, release.yml) pass an environment name and an image DIGEST.
+#
+# Manual approval is not coded here: it is a property of the GitHub *environment*.
+# Configure in Settings -> Environments:
+#   dev        : no protection
+#   staging    : deployment branches limited to release/**, hotfix/**
+#   production : required reviewers = @acme-invest/release-approvers, "prevent self-review" ON,
+#                deployment tags limited to v*, environment secrets/vars scoped here only.
+# A job that references `environment: production` pauses until an approver accepts it; the
+# approval (who, when) is recorded in the run, which is part of the change's audit evidence.
+# (Which protection rules are available for private repos depends on the GitHub plan: check the docs.)
+name: _deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      image:
+        type: string
+        required: true
+        description: Image reference by digest, e.g. 1234.dkr.ecr.eu-west-1.amazonaws.com/acme-invest/order-service@sha256:...
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.SERVICE_URL }}          # environment-scoped variable, shown on the run page
+    # Only one deploy per environment at a time; queue the next one rather than cancel it.
+    concurrency:
+      group: deploy-order-service-${{ inputs.environment }}
+      cancel-in-progress: false
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5            # for the Helm chart and smoke tests, NOT to rebuild anything
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}   # a different role per environment (prod role trusts only environment:production)
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Kube context
+        run: aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER }}"
+
+      # Same chart and same image for every environment; only the values file differs.
+      # Flyway migrations run as a Helm pre-upgrade hook Job using the SAME image, so the schema is
+      # migrated before new pods start. Migrations must be expand/contract (backward compatible),
+      # because old pods keep serving traffic during the rolling update.
+      # Helm 4 flags: --rollback-on-failure restores the previous release if pods never become ready
+      # (Helm 3 called this --atomic). Pin the Helm version on the runner so flags do not drift.
+      - name: Helm upgrade
+        env:
+          IMAGE: ${{ inputs.image }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          helm upgrade --install order-service deploy/helm/order-service \
+            --namespace order --create-namespace \
+            --values "deploy/helm/order-service/values-${ENVIRONMENT}.yaml" \
+            --set image.ref="$IMAGE" \
+            --set-string podAnnotations.git-sha="$GITHUB_SHA" \
+            --rollback-on-failure --wait=watcher --timeout 10m
+
+      # Smoke test: a few read-only, synthetic checks against the live environment.
+      # It must never place a real order; it hits health, a price quote and a dry-run validation.
+      - name: Smoke test
+        env:
+          BASE_URL: ${{ vars.SERVICE_URL }}
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 10 --retry-delay 6 --retry-all-errors "$BASE_URL/actuator/health/readiness"
+          curl -fsS "$BASE_URL/actuator/info" | grep -q "$GITHUB_SHA" || {
+            echo "::warning::info endpoint does not report this commit (did the rollout finish?)"; }
+          curl -fsS -X POST "$BASE_URL/api/v1/orders:validate" \
+            -H 'Content-Type: application/json' \
+            -d '{"accountId":"SMOKE-0001","isin":"US0378331005","side":"BUY","type":"LIMIT","quantity":"1","limitPrice":{"amount":"1.00","currency":"USD"}}' \
+            -o /dev/null
+
+      - name: Record deployment
+        if: always()
+        run: |
+          {
+            echo "### order-service -> ${{ inputs.environment }}"
+            echo "- image: \`${{ inputs.image }}\`"
+            echo "- commit: \`$GITHUB_SHA\` ref: \`$GITHUB_REF_NAME\`"
+            echo "- triggered by: $GITHUB_ACTOR, run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "- result: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"

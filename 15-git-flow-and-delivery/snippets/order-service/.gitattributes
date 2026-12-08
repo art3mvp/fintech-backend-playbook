@@ -1,0 +1,40 @@
+# .gitattributes: makes line endings, diffs and merges behave the same on every OS.
+# Without it, a Windows checkout with core.autocrlf=true and a Linux CI runner can
+# produce whole-file diffs and break shell scripts with "\r: command not found".
+
+# Default: let Git detect text files and normalise them to LF in the repository.
+*               text=auto
+
+# Source and config: always LF in the working tree too (containers and CI run Linux).
+*.java          text eol=lf diff=java
+*.kt            text eol=lf diff=kotlin
+*.xml           text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.json          text eol=lf
+*.properties    text eol=lf
+*.sql           text eol=lf
+*.md            text eol=lf diff=markdown
+*.sh            text eol=lf
+mvnw            text eol=lf
+gradlew         text eol=lf
+Dockerfile      text eol=lf
+
+# Windows-only scripts need CRLF to run correctly.
+*.bat           text eol=crlf
+*.cmd           text eol=crlf
+
+# Binary: never normalise, never try a textual diff or merge.
+*.jar           binary
+*.png           binary
+*.jpg           binary
+*.p12           binary
+*.jks           binary
+
+# Generated files: collapse them in GitHub PR diffs and exclude from language stats.
+src/main/generated/**   linguist-generated=true
+**/openapi/generated/** linguist-generated=true
+
+# Append-only files: union merge keeps both sides instead of conflicting when two branches add lines.
+# Use with care: it never reports a conflict, so review the result.
+CHANGELOG.md    merge=union

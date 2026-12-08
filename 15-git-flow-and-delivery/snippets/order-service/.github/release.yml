@@ -1,0 +1,18 @@
+# Categories for GitHub's auto-generated release notes (gh release create --generate-notes).
+# PRs are grouped by label; label PRs automatically from the Conventional Commit title
+# (e.g. with a labeler action) so nobody has to remember.
+changelog:
+  exclude:
+    labels: [skip-changelog]
+    authors: [dependabot]
+  categories:
+    - title: Breaking changes
+      labels: [breaking-change]
+    - title: Features
+      labels: [feat]
+    - title: Bug fixes
+      labels: [fix]
+    - title: Security
+      labels: [security]
+    - title: Other changes
+      labels: ['*']

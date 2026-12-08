@@ -1,0 +1,25 @@
+# CODEOWNERS for the order-service repository.
+# Syntax: <pattern> <owner> [<owner> ...]. The LAST matching pattern wins, so put
+# the general rule first and the specific ones after it.
+# Owners are requested automatically as reviewers; with the branch protection / ruleset
+# option "Require review from Code Owners" their approval becomes mandatory.
+# Prefer teams over individuals: people go on holiday, teams do not.
+
+# Default owners for everything
+*                                   @acme-invest/order-team
+
+# Core order lifecycle and money handling: second pair of eyes from trading-core
+/src/main/java/com/acme/invest/order/domain/      @acme-invest/order-team @acme-invest/trading-core
+/src/main/java/com/acme/invest/money/             @acme-invest/trading-core
+
+# Event contracts are shared with other services: changes need the platform/contract owners
+/src/main/avro/                     @acme-invest/order-team @acme-invest/event-contracts
+/src/main/resources/openapi/        @acme-invest/order-team @acme-invest/api-guild
+
+# Schema migrations: a DBA-minded reviewer
+/src/main/resources/db/migration/   @acme-invest/order-team @acme-invest/data-platform
+
+# Delivery pipeline and who-reviews-what are controls themselves: platform + security
+/.github/workflows/                 @acme-invest/platform @acme-invest/appsec
+/.github/CODEOWNERS                 @acme-invest/platform @acme-invest/appsec
+/deploy/                            @acme-invest/platform

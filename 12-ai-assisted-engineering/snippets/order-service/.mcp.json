@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "issue-tracker": {
+      "type": "http",
+      "url": "${ISSUE_TRACKER_MCP_URL:-https://mcp.issues.internal.acme-invest.example/mcp}",
+      "headers": {
+        "Authorization": "Bearer ${ISSUE_TRACKER_READ_TOKEN}"
+      }
+    },
+    "engineering-docs": {
+      "type": "http",
+      "url": "https://mcp.docs.internal.acme-invest.example/mcp",
+      "headers": {
+        "Authorization": "Bearer ${DOCS_SEARCH_TOKEN}"
+      }
+    },
+    "schema-registry": {
+      "type": "stdio",
+      "command": "./tools/mcp/schema-registry-mcp",
+      "args": ["--read-only", "--subjects", "orders.v1-value,executions.v1-value"],
+      "env": {
+        "SCHEMA_REGISTRY_URL": "${SCHEMA_REGISTRY_URL:-https://schema-registry.dev.internal.acme-invest.example}"
+      }
+    }
+  }
+}

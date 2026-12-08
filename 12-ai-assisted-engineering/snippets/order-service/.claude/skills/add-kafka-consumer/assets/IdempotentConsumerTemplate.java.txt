@@ -1,0 +1,44 @@
+package com.acme.invest.__SERVICE__.messaging;
+
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
+
+// Template used by the add-kafka-consumer skill. Replace __SERVICE__, __TOPIC__, __EVENT__,
+// __CONSUMER_NAME__ and the side effect. Keep the structure.
+@Component
+public class __EVENT__Consumer {
+
+    private static final Logger log = LoggerFactory.getLogger(__EVENT__Consumer.class);
+    private static final String CONSUMER = "__CONSUMER_NAME__";
+
+    private final JdbcTemplate jdbc;
+
+    public __EVENT__Consumer(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    @KafkaListener(topics = "__TOPIC__", groupId = "__SERVICE__-service")
+    @Transactional
+    public void on(ConsumerRecord<String, __EVENT__> record) {
+        __EVENT__ event = record.value();
+
+        int inserted = jdbc.update("""
+                INSERT INTO processed_events (consumer, event_id, processed_at)
+                VALUES (?, ?, now())
+                ON CONFLICT (consumer, event_id) DO NOTHING
+                """, CONSUMER, event.eventId());
+        if (inserted == 0) {
+            log.info("Duplicate ignored eventId={} partition={} offset={}",
+                    event.eventId(), record.partition(), record.offset());
+            return;
+        }
+
+        // SIDE EFFECT HERE: atomic SQL only (upsert / conditional update). No try/catch:
+        // exceptions go to the container's DefaultErrorHandler (retry, then __TOPIC__.dlt).
+    }
+}

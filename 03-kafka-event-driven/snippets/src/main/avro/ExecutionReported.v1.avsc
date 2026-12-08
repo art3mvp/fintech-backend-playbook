@@ -1,0 +1,22 @@
+{
+  "type": "record",
+  "name": "ExecutionReported",
+  "namespace": "com.acme.invest.execution.avro",
+  "doc": "A full or partial fill. Topic executions.v1, key = accountId. Subject: executions.v1-value.",
+  "fields": [
+    { "name": "eventId",       "type": { "type": "string", "logicalType": "uuid" } },
+    { "name": "correlationId", "type": { "type": "string", "logicalType": "uuid" } },
+    { "name": "causationId",   "type": ["null", { "type": "string", "logicalType": "uuid" }], "default": null },
+    { "name": "occurredAt",    "type": { "type": "long", "logicalType": "timestamp-millis" } },
+    { "name": "executionId",   "type": "string", "doc": "Venue execution id, unique per fill" },
+    { "name": "orderId",       "type": { "type": "string", "logicalType": "uuid" } },
+    { "name": "accountId",     "type": { "type": "string", "logicalType": "uuid" } },
+    { "name": "isin",          "type": "string" },
+    { "name": "side",          "type": { "type": "enum", "name": "Side", "symbols": ["BUY", "SELL"] } },
+    { "name": "quantity",      "type": { "type": "bytes", "logicalType": "decimal", "precision": 20, "scale": 8 } },
+    { "name": "price",         "type": { "type": "bytes", "logicalType": "decimal", "precision": 20, "scale": 8 } },
+    { "name": "priceCurrency", "type": "string", "doc": "ISO 4217, e.g. EUR" },
+    { "name": "fees",          "type": { "type": "bytes", "logicalType": "decimal", "precision": 20, "scale": 8 } },
+    { "name": "feesCurrency",  "type": "string" }
+  ]
+}

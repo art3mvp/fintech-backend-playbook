@@ -1,0 +1,31 @@
+{
+  "name": "order-service-outbox",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "plugin.name": "pgoutput",
+    "database.hostname": "${file:/opt/kafka/secrets/orderdb.properties:host}",
+    "database.port": "5432",
+    "database.user": "${file:/opt/kafka/secrets/orderdb.properties:user}",
+    "database.password": "${file:/opt/kafka/secrets/orderdb.properties:password}",
+    "database.dbname": "orders",
+    "topic.prefix": "orderdb",
+    "slot.name": "order_outbox_slot",
+    "publication.name": "order_outbox_pub",
+    "publication.autocreate.mode": "filtered",
+    "table.include.list": "public.outbox_event",
+    "tombstones.on.delete": "false",
+    "transforms": "outbox",
+    "transforms.outbox.type": "io.debezium.transforms.outbox.EventRouter",
+    "transforms.outbox.table.field.event.id": "event_id",
+    "transforms.outbox.table.field.event.key": "message_key",
+    "transforms.outbox.table.field.event.payload": "payload",
+    "transforms.outbox.route.by.field": "topic",
+    "transforms.outbox.route.topic.replacement": "${routedByValue}",
+    "transforms.outbox.table.fields.additional.placement": "event_type:header:acme-event-type,event_id:header:acme-event-id,aggregate_version:header:acme-aggregate-version",
+    "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "value.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "producer.override.acks": "all",
+    "producer.override.enable.idempotence": "true",
+    "_comment": "With CDC the relay is Debezium: do NOT update published_at (the router expects inserts only; deletes are filtered). Purge old rows with a scheduled DELETE or partition drop. Monitor replication slot lag: a stopped connector makes PostgreSQL retain WAL until the disk fills. producer.override.* needs connector.client.config.override.policy=All on the Connect worker."
+  }
+}

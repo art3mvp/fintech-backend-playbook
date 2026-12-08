@@ -1,0 +1,95 @@
+# Kafka configuration for an Acme Invest service (Spring Boot 3.x + spring-kafka).
+# Principle: be explicit about every setting that affects durability or ordering, even when it
+# matches the current client default. Defaults change between Kafka versions (linger.ms went from
+# 0 to 5 in Kafka 4.0); a reviewer should not need to know the client version to judge safety.
+spring:
+  application:
+    name: portfolio-service
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    client-id: ${spring.application.name}
+
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      # Wait for all in-sync replicas. Combined with topic min.insync.replicas=2 and RF=3 this
+      # means an acknowledged write survives the loss of any single broker.
+      acks: all
+      # Total time budget for a send (batching + retries + in-flight). Retries are bounded by
+      # this, not by "retries". Must be >= linger.ms + request.timeout.ms.
+      properties:
+        enable.idempotence: true                    # no duplicates/reordering from producer retries
+        max.in.flight.requests.per.connection: 5    # <= 5 keeps ordering guarantees with idempotence
+        delivery.timeout.ms: 120000
+        request.timeout.ms: 30000
+        linger.ms: 10                               # small wait to build bigger batches
+        spring.json.add.type.headers: false         # contract is the schema, not a Java class name
+      batch-size: 65536
+      compression-type: zstd                        # good ratio for JSON; lz4 if CPU-bound
+      # Uncomment ONLY for consume-transform-produce inside Kafka (EOS). It makes every
+      # KafkaTemplate.send() transactional and requires a transaction context.
+      # transaction-id-prefix: ${spring.application.name}-tx-
+
+    consumer:
+      group-id: ${spring.application.name}
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # ErrorHandlingDeserializer wraps the real deserializer: a malformed record becomes a
+      # DeserializationException handed to the error handler (-> DLT) instead of an endless
+      # poll/fail loop on the same offset (the classic poison pill).
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      enable-auto-commit: false                     # the container commits after processing
+      auto-offset-reset: earliest                   # a new group must not silently skip history
+      isolation-level: read_committed               # never see records from aborted transactions
+      max-poll-records: 100                         # smaller batches -> bounded time per poll()
+      properties:
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JsonDeserializer
+        spring.json.trusted.packages: "com.acme.invest.*"
+        max.poll.interval.ms: 300000                # must exceed worst-case time to process max-poll-records
+        # Static membership: a rolling restart within session.timeout.ms does not trigger a rebalance.
+        # Must be unique per instance (pod name in Kubernetes, task id in ECS).
+        group.instance.id: ${HOSTNAME:local}-${spring.application.name}
+        # Classic protocol: cooperative assignor avoids stop-the-world rebalances.
+        partition.assignment.strategy: org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+        # Kafka 4.x brokers + clients: opt in to the KIP-848 protocol instead (then remove
+        # partition.assignment.strategy and session/heartbeat settings; they move broker-side).
+        # group.protocol: consumer
+
+    template:
+      observation-enabled: true                     # propagate trace context into record headers
+
+    listener:
+      ack-mode: manual                             # commit only after our DB transaction committed
+      concurrency: 3                                # consumer threads per instance (<= partitions)
+      observation-enabled: true                     # Micrometer tracing across produce/consume
+      missing-topics-fatal: false
+
+    streams:
+      application-id: ${spring.application.name}-positions
+      properties:
+        processing.guarantee: exactly_once_v2
+        replication.factor: 3                       # internal changelog/repartition topics
+        num.standby.replicas: 1                     # warm copy of state stores for fast failover
+        default.deserialization.exception.handler: org.apache.kafka.streams.errors.LogAndFailExceptionHandler
+
+acme:
+  kafka:
+    topics:
+      orders: orders.v1
+      executions: executions.v1
+      positions: positions.v1
+      prices: prices.v1
+
+---
+# Production profile: TLS everywhere + IAM auth on Amazon MSK.
+# (aws-msk-iam-auth library on the classpath.) For self-managed clusters use SASL/SCRAM or mTLS.
+spring:
+  config:
+    activate:
+      on-profile: aws
+  kafka:
+    security:
+      protocol: SASL_SSL
+    properties:
+      sasl.mechanism: AWS_MSK_IAM
+      sasl.jaas.config: software.amazon.msk.auth.iam.IAMLoginModule required;
+      sasl.client.callback.handler.class: software.amazon.msk.auth.iam.IAMClientCallbackHandler

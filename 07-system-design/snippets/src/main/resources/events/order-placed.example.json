@@ -1,0 +1,24 @@
+{
+  "eventId": "6f1c2a7e-3b0d-4c55-9f0e-1f6a9a8f2b10",
+  "eventType": "OrderPlaced",
+  "schemaVersion": 1,
+  "source": "order-service",
+  "aggregateType": "Order",
+  "aggregateId": "0b7e8a52-9a4e-4f0c-8a4b-3f0f6d1d7c21",
+  "aggregateVersion": 0,
+  "occurredAt": "2026-12-08T14:31:07.412Z",
+  "correlationId": "6f1c2a7e-3b0d-4c55-9f0e-1f6a9a8f2b10",
+  "causationId": "req-01JEX2W6Q4Y9H0Z3T7R5B8N1KD",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  "payload": {
+    "orderId": "0b7e8a52-9a4e-4f0c-8a4b-3f0f6d1d7c21",
+    "accountId": "c5a1d2e3-1111-4a4a-9b9b-0a0a0a0a0a0a",
+    "isin": "US0378331005",
+    "side": "BUY",
+    "type": "LIMIT",
+    "quantity": "2.5",
+    "limitPrice": { "amount": "190.00", "currency": "USD" },
+    "timeInForce": "DAY",
+    "estimatedCost": { "amount": "475.95", "currency": "EUR" }
+  }
+}

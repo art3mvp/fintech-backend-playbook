@@ -1,0 +1,257 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Acme Invest - portfolio fill consumer (EventBridge -> SQS -> Lambda -> DynamoDB) and pricing quote API
+  (HTTP API -> Lambda -> DynamoDB). Least-privilege IAM written by hand, no wildcards on resources.
+
+Parameters:
+  Stage:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+  EventBusName:
+    Type: String
+    Default: acme-invest-domain-events
+  AlarmTopicArn:
+    Type: String
+    Description: SNS topic for operational alarms (owned by the platform stack)
+
+Globals:
+  Function:
+    Runtime: java21
+    Architectures: [arm64]          # Graviton: usually cheaper per GB-second; verify your dependencies support it
+    MemorySize: 2048                # CPU scales with memory; Java init benefits from more than the minimum
+    Tracing: Active
+    SnapStart:
+      ApplyOn: PublishedVersions    # SnapStart only works on published versions / aliases, never $LATEST
+    AutoPublishAlias: live          # every deploy publishes a version and moves the alias (needed for SnapStart)
+    Environment:
+      Variables:
+        JAVA_TOOL_OPTIONS: "-XX:+TieredCompilation -XX:TieredStopAtLevel=1"  # favour fast startup over peak JIT
+    Tags:
+      service: portfolio-service
+      stage: !Ref Stage
+
+Resources:
+  # ---------- Data ----------
+  PortfolioTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub acme-${Stage}-portfolio
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      TimeToLiveSpecification:          # expires the FILL# dedup markers
+        AttributeName: expiresAt
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true                # KMS; add KMSMasterKeyId + SSEType: KMS for a customer-managed key
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES   # feeds positions.v1 publication via a Pipe (not shown)
+
+  IdempotencyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub acme-${Stage}-portfolio-idempotency
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: id, AttributeType: S }   # Powertools default schema
+      KeySchema:
+        - { AttributeName: id, KeyType: HASH }
+      TimeToLiveSpecification:
+        AttributeName: expiration
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  QuotesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub acme-${Stage}-quotes
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      SSESpecification:
+        SSEEnabled: true
+
+  # ---------- Messaging ----------
+  FillEventsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub acme-${Stage}-portfolio-fill-events-dlq
+      MessageRetentionPeriod: 1209600   # 14 days, the SQS maximum: time to investigate and redrive
+      SqsManagedSseEnabled: true
+
+  FillEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub acme-${Stage}-portfolio-fill-events
+      VisibilityTimeout: 185            # >= 6 x function timeout (30 s) + batching window (5 s)
+      MessageRetentionPeriod: 345600    # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FillEventsDLQ.Arn
+        maxReceiveCount: 5              # AWS guidance for Lambda consumers: at least 5
+
+  # EventBridge rule on the domain bus: only FillExecuted events from execution-service.
+  FillExecutedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub acme-${Stage}-fill-executed-to-portfolio
+      EventBusName: !Ref EventBusName
+      EventPattern:
+        source: [com.acme.invest.execution]
+        detail-type: [FillExecuted]
+      Targets:
+        - Id: portfolio-fill-events
+          Arn: !GetAtt FillEventsQueue.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 185
+            MaximumEventAgeInSeconds: 86400
+          DeadLetterConfig:             # events EventBridge could not deliver to SQS at all (same DLQ: both carry the event envelope)
+            Arn: !GetAtt FillEventsDLQ.Arn
+
+  # Resource policy: only THIS rule may send to the queue (confused-deputy protection via aws:SourceArn).
+  FillEventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref FillEventsQueue, !Ref FillEventsDLQ]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowFillExecutedRule
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: [!GetAtt FillEventsQueue.Arn, !GetAtt FillEventsDLQ.Arn]
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt FillExecutedRule.Arn
+
+  # ---------- Compute ----------
+  FillEventsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub acme-${Stage}-portfolio-fill-events
+      CodeUri: ../lambda
+      Handler: com.acme.invest.portfolio.lambda.FillEventsSqsHandler::handleRequest
+      Timeout: 30
+      Environment:
+        Variables:
+          POSITIONS_TABLE: !Ref PortfolioTable
+          IDEMPOTENCY_TABLE: !Ref IdempotencyTable
+      Events:
+        FillEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt FillEventsQueue.Arn   # SAM adds the receive/delete/get-attributes permissions
+            BatchSize: 25
+            MaximumBatchingWindowInSeconds: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 20             # protects DynamoDB hot keys and downstreams; tune with load tests
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            # TransactWriteItems is authorised per contained action, so grant exactly those
+            - Sid: ApplyFills
+              Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+              Resource: !GetAtt PortfolioTable.Arn
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys: ["ACCOUNT#*", "FILL#*"]   # fine-grained: only these key prefixes
+            - Sid: PowertoolsIdempotency
+              Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
+              Resource: !GetAtt IdempotencyTable.Arn
+
+  QuoteFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub acme-${Stage}-pricing-get-quote
+      CodeUri: ../lambda
+      Handler: com.acme.invest.pricing.lambda.GetQuoteHandler::handleRequest
+      Timeout: 5                        # a read API should fail fast; API Gateway would cut it anyway
+      Environment:
+        Variables:
+          QUOTES_TABLE: !Ref QuotesTable
+      Events:
+        GetQuote:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref QuotesApi
+            Path: /quotes/{isin}
+            Method: GET
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !GetAtt QuotesTable.Arn
+
+  QuotesApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref Stage
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 200       # per-route protection below the account limit
+        ThrottlingRateLimit: 100
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/{{resolve:ssm:/acme/${Stage}/cognito/user-pool-id}}
+              audience:
+                - !Sub "{{resolve:ssm:/acme/${Stage}/cognito/app-client-id}}"
+
+  # ---------- Alarms ----------
+  FillEventsDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A fill could not be applied to a position. Investigate before redriving.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - { Name: QueueName, Value: !GetAtt FillEventsDLQ.QueueName }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopicArn]
+
+  FillEventsAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Fills are queuing up; positions shown to customers are going stale.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - { Name: QueueName, Value: !GetAtt FillEventsQueue.QueueName }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 120
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref AlarmTopicArn]
+
+Outputs:
+  QuotesApiUrl:
+    Value: !Sub https://${QuotesApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}
+  FillEventsQueueUrl:
+    Value: !Ref FillEventsQueue

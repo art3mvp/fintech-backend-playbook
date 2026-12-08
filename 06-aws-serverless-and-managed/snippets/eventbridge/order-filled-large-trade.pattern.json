@@ -1,0 +1,13 @@
+{
+  "source": ["com.acme.invest.execution"],
+  "detail-type": ["FillExecuted"],
+  "detail": {
+    "orderStatus": ["FILLED"],
+    "notional": {
+      "currency": ["EUR", "GBP", "CHF"],
+      "amount": [{ "numeric": [">=", 10000] }]
+    },
+    "channel": [{ "anything-but": ["INTERNAL_REBALANCE"] }],
+    "accountId": [{ "exists": true }]
+  }
+}

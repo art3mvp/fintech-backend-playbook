@@ -1,0 +1,24 @@
+{
+  "version": "0",
+  "id": "6f1c2a7e-3b0d-4c55-9a51-0d6e1b2f9e10",
+  "detail-type": "FillExecuted",
+  "source": "com.acme.invest.execution",
+  "account": "111122223333",
+  "time": "2026-12-08T10:15:30Z",
+  "region": "eu-central-1",
+  "resources": [],
+  "detail": {
+    "schemaVersion": 1,
+    "fillId": "F-20261208-000042",
+    "orderId": "0b8d3c3e-6a51-4f0e-9f1e-1b9c0f0a7d11",
+    "accountId": "ACC-7781",
+    "isin": "DE0007164600",
+    "side": "BUY",
+    "quantity": 100,
+    "price": { "amount": 123.45, "currency": "EUR" },
+    "notional": { "amount": 12345.00, "currency": "EUR" },
+    "orderStatus": "FILLED",
+    "channel": "MOBILE",
+    "executedAt": "2026-12-08T10:15:29.874Z"
+  }
+}

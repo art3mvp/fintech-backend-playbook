@@ -1,0 +1,207 @@
+{
+  "Comment": "Acme Invest order placement saga (Standard workflow). Forward steps: validate -> reserve cash -> route to market and wait for the venue ack. Any failure after the reservation runs the compensations in reverse order. ${...} placeholders are filled by DefinitionSubstitutions (SAM) or templatefile() (Terraform).",
+  "StartAt": "ValidateOrder",
+  "TimeoutSeconds": 3600,
+  "States": {
+    "ValidateOrder": {
+      "Type": "Task",
+      "Comment": "order-service: NEW -> VALIDATED (instrument tradable, market open, limits). Pure check, nothing to compensate.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ValidateOrderFunctionArn}",
+        "Payload": {
+          "orderId.$": "$.order.orderId",
+          "order.$": "$.order"
+        }
+      },
+      "ResultSelector": { "status.$": "$.Payload.status", "reason.$": "$.Payload.reason" },
+      "ResultPath": "$.validation",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "RejectOrder" }
+      ],
+      "Next": "IsValid"
+    },
+
+    "IsValid": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.validation.status", "StringEquals": "VALIDATED", "Next": "ReserveCash" }
+      ],
+      "Default": "RejectOrder"
+    },
+
+    "ReserveCash": {
+      "Type": "Task",
+      "Comment": "portfolio-service: hold notional + fees in the order currency. Idempotent on orderId so retries cannot double-reserve.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ReserveCashFunctionArn}",
+        "Payload": {
+          "reservationId.$": "States.Format('RES-{}', $.order.orderId)",
+          "accountId.$": "$.order.accountId",
+          "orderId.$": "$.order.orderId",
+          "side.$": "$.order.side",
+          "quantity.$": "$.order.quantity",
+          "limitPrice.$": "$.order.limitPrice"
+        }
+      },
+      "ResultSelector": { "reservationId.$": "$.Payload.reservationId", "amount.$": "$.Payload.amount" },
+      "ResultPath": "$.reservation",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["InsufficientFunds"], "ResultPath": "$.error", "Next": "RejectOrder" },
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ReleaseCash" }
+      ],
+      "Next": "RouteToMarket"
+    },
+
+    "RouteToMarket": {
+      "Type": "Task",
+      "Comment": "execution-service picks the message from SQS, sends the order to the venue, and calls SendTaskSuccess/Failure with the token when the venue acks. The workflow pays nothing while it waits.",
+      "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      "Parameters": {
+        "QueueUrl": "${ExecutionRequestsQueueUrl}",
+        "MessageGroupId.$": "$.order.accountId",
+        "MessageDeduplicationId.$": "$.order.orderId",
+        "MessageBody": {
+          "taskToken.$": "$$.Task.Token",
+          "orderId.$": "$.order.orderId",
+          "order.$": "$.order",
+          "reservationId.$": "$.reservation.reservationId"
+        }
+      },
+      "HeartbeatSeconds": 60,
+      "TimeoutSeconds": 300,
+      "ResultPath": "$.routing",
+      "Catch": [
+        { "ErrorEquals": ["States.Timeout", "States.HeartbeatTimeout"], "ResultPath": "$.error", "Next": "CancelAtVenue" },
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ReleaseCash" }
+      ],
+      "Next": "MarkRouted"
+    },
+
+    "MarkRouted": {
+      "Type": "Task",
+      "Comment": "order-service: VALIDATED -> ROUTED. Fills arrive later as events (executions.v1), outside this saga.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${UpdateOrderStatusFunctionArn}",
+        "Payload": {
+          "orderId.$": "$.order.orderId",
+          "status": "ROUTED",
+          "venueOrderId.$": "$.routing.venueOrderId"
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 6, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "CompensationFailed" }
+      ],
+      "End": true
+    },
+
+    "CancelAtVenue": {
+      "Type": "Task",
+      "Comment": "Compensation for an unknown routing outcome: the order may be live at the venue. Cancel it before releasing cash, otherwise a late fill could hit an account with no reservation.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${CancelAtVenueFunctionArn}",
+        "Payload": { "orderId.$": "$.order.orderId" }
+      },
+      "ResultPath": null,
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 10, "BackoffRate": 2.0, "MaxDelaySeconds": 60, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "CompensationFailed" }
+      ],
+      "Next": "ReleaseCash"
+    },
+
+    "ReleaseCash": {
+      "Type": "Task",
+      "Comment": "Compensation for ReserveCash. Must be idempotent and must not fail on 'no reservation found' (ReserveCash may itself have failed half-way).",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ReleaseCashFunctionArn}",
+        "Payload": {
+          "reservationId.$": "States.Format('RES-{}', $.order.orderId)",
+          "accountId.$": "$.order.accountId"
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 10, "BackoffRate": 2.0, "MaxDelaySeconds": 60, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "CompensationFailed" }
+      ],
+      "Next": "RejectOrder"
+    },
+
+    "RejectOrder": {
+      "Type": "Task",
+      "Comment": "order-service: -> REJECTED with the reason; publishes OrderRejected so notification-service tells the customer.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${UpdateOrderStatusFunctionArn}",
+        "Payload": {
+          "orderId.$": "$.order.orderId",
+          "status": "REJECTED",
+          "context.$": "$"
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 6, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "CompensationFailed" }
+      ],
+      "Next": "OrderRejected"
+    },
+
+    "OrderRejected": {
+      "Type": "Fail",
+      "Error": "OrderRejected",
+      "Cause": "Order was rejected and all completed steps were compensated"
+    },
+
+    "CompensationFailed": {
+      "Type": "Task",
+      "Comment": "Last resort: a compensation exhausted its retries. Page a human; the saga cannot reach a consistent state alone.",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${OpsAlertsTopicArn}",
+        "Subject": "Order saga compensation failed",
+        "Message.$": "States.JsonToString($)"
+      },
+      "Next": "SagaStuck"
+    },
+
+    "SagaStuck": {
+      "Type": "Fail",
+      "Error": "CompensationFailed",
+      "Cause": "Manual intervention required"
+    }
+  }
+}

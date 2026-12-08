@@ -1,0 +1,47 @@
+spring:
+  application:
+    name: order-service
+  threads:
+    virtual:
+      enabled: true          # Boot 3.2+: Tomcat request handling on virtual threads (cheap blocking I/O)
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true   # reject unexpected fields on requests (mass-assignment protection)
+    default-property-inclusion: non_null
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: https://auth.acme-invest.example/realms/customers   # discovers the JWKS, validates "iss"
+          audiences: order-service                                         # validates "aud" (Boot 3.2+)
+  datasource:
+    url: jdbc:postgresql://localhost:5432/orders
+    username: orders
+    password: ${DB_PASSWORD}
+
+server:
+  forward-headers-strategy: framework   # trust X-Forwarded-* from the gateway so Location headers are public URLs
+  error:
+    include-stacktrace: never
+    include-message: never
+
+acme:
+  api:
+    cursor-secret: ${CURSOR_SECRET}       # >= 32 bytes, from the secret store
+
+# Outbound clients (see consuming-apis.md). Timeouts are set in code on the request factory.
+resilience4j:
+  circuitbreaker:
+    instances:
+      pricing:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 50
+        minimum-number-of-calls: 20
+        failure-rate-threshold: 50
+        slow-call-duration-threshold: 1s
+        slow-call-rate-threshold: 80
+        wait-duration-in-open-state: 10s
+        permitted-number-of-calls-in-half-open-state: 5
+        ignore-exceptions:                 # 4xx are the caller's problem, not a sign the dependency is unhealthy
+          - org.springframework.web.client.HttpClientErrorException
+        register-health-indicator: false   # an open breaker to a dependency must not fail OUR readiness probe

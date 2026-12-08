@@ -1,0 +1,616 @@
+openapi: 3.1.0
+# Contract-first: this file is the source of truth, reviewed in PRs and linted in CI (Spectral) before any code.
+# Breaking-change detection (oasdiff or similar) runs against the last released version of this file.
+info:
+  title: Acme Invest Orders API
+  version: 1.4.0          # version of the DOCUMENT (semver). The URL major (/v1) only changes on breaking changes.
+  summary: Place, inspect, amend and cancel securities orders.
+  description: |
+    Conventions used across every Acme Invest API:
+    - JSON, UTF-8, camelCase property names.
+    - Money and quantities are decimal STRINGS ("185.20"), never JSON numbers. Currencies are ISO 4217 codes.
+    - Timestamps are ISO 8601 / RFC 3339 strings in UTC with a "Z" suffix.
+    - Errors are RFC 9457 Problem Details (application/problem+json). Switch on `type`, never on `detail`.
+    - Unknown response properties and unknown enum-like values MUST be tolerated by clients.
+    - POST requests that create resources require an `Idempotency-Key` header.
+    - Writes on an existing order require `If-Match` with the order's current ETag.
+  contact:
+    name: Orders team
+    url: https://developer.acme-invest.example/orders
+servers:
+  - url: https://api.acme-invest.example
+    description: Production
+  - url: https://api.sandbox.acme-invest.example
+    description: Sandbox (simulated market)
+
+security:
+  - customerAuth: [orders:read]
+
+tags:
+  - name: Orders
+
+paths:
+  /v1/accounts/{accountId}/orders:
+    parameters:
+      - $ref: '#/components/parameters/AccountId'
+    post:
+      tags: [Orders]
+      operationId: createOrder
+      summary: Place a new order
+      description: |
+        Creates the order and returns it in status `NEW`. Validation against buying power and routing to the
+        market happen asynchronously; follow the order resource (poll with If-None-Match, or webhooks) to see
+        it progress. Retrying with the same `Idempotency-Key` and the same body returns the original response.
+      security:
+        - customerAuth: [orders:write]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateOrderRequest'
+            examples:
+              limitBuy:
+                summary: Limit buy of 10 shares
+                value:
+                  isin: US0378331005
+                  side: BUY
+                  type: LIMIT
+                  quantity: "10"
+                  limitPrice: { amount: "185.20", currency: USD }
+              marketSellFractional:
+                summary: Market sell of a fractional quantity
+                value:
+                  isin: IE00B4L5Y983
+                  side: SELL
+                  type: MARKET
+                  quantity: "2.5"
+      responses:
+        '201':
+          description: Order created (or replay of the original creation).
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Another request with the same Idempotency-Key is still in progress. Retry later with the same key.
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: |
+            Either the Idempotency-Key was already used with a different request (`type` .../idempotency-key-reused),
+            or a business rule rejected the order (`type` .../business-rule-violation, see `code`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/BusinessProblem'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+    get:
+      tags: [Orders]
+      operationId: listOrders
+      summary: List the account's orders, newest first
+      description: |
+        Cursor-paginated. Pass `page.nextCursor` from the previous response as `cursor` to get the next page,
+        keeping the same filters. Cursors are opaque and may expire; on 400 `invalid-cursor`, restart from page one.
+      parameters:
+        - name: status
+          in: query
+          description: Filter by one or more statuses (repeat the parameter). Absent = all.
+          style: form
+          explode: true
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/OrderStatus'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: One page of orders.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /v1/orders/{orderId}:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    get:
+      tags: [Orders]
+      operationId: getOrder
+      summary: Get one order
+      parameters:
+        - name: If-None-Match
+          in: header
+          required: false
+          description: ETag from a previous response. If unchanged, the server answers 304 with no body.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The order.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Cache-Control:
+              description: Always `no-cache, private`. Revalidate with If-None-Match; never store in shared caches.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '304':
+          description: Not modified since the ETag given in If-None-Match.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [Orders]
+      operationId: amendOrder
+      summary: Amend quantity and/or limit price of a working LIMIT order
+      description: |
+        JSON Merge Patch (RFC 7396). Only `quantity` and `limitPrice` may appear. `null` (removal) is not allowed
+        for either. Requires If-Match; a stale ETag returns 412.
+      security:
+        - customerAuth: [orders:write]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema:
+              $ref: '#/components/schemas/OrderAmendment'
+            example:
+              limitPrice: { amount: "184.90", currency: USD }
+      responses:
+        '200':
+          description: Amended order.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/StateConflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '415':
+          description: Content-Type is not application/merge-patch+json.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Patch is well-formed JSON but cannot be applied (unknown or immutable field, null value).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ValidationProblem'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+
+  /v1/orders/{orderId}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/OrderId'
+    post:
+      tags: [Orders]
+      operationId: cancelOrder
+      summary: Cancel an order
+      description: |
+        Orders not yet at the market are cancelled immediately (200). Orders already routed need confirmation
+        from the venue (202): the order keeps its status until the venue answers and may still be (partially)
+        filled meanwhile. Poll the `Location` or subscribe to the `order.cancelled` webhook.
+        Cancelling an order that is already CANCELLED returns 200 with the current state (idempotent end state).
+      security:
+        - customerAuth: [orders:write]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Cancelled.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '202':
+          description: Cancel request sent to the market; final status will follow.
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/StateConflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+
+components:
+  securitySchemes:
+    customerAuth:
+      type: oauth2
+      description: Customer-facing apps use Authorization Code + PKCE. Tokens are JWTs with audience `order-service`.
+      flows:
+        authorizationCode:
+          authorizationUrl: https://auth.acme-invest.example/realms/customers/protocol/openid-connect/auth
+          tokenUrl: https://auth.acme-invest.example/realms/customers/protocol/openid-connect/token
+          scopes:
+            orders:read: Read orders of the user's accounts
+            orders:write: Place, amend and cancel orders on the user's accounts
+
+  parameters:
+    AccountId:
+      name: accountId
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[A-Z0-9-]{3,64}$'
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Client-generated unique key (UUID recommended) for this logical operation. Reuse it ONLY to retry the
+        exact same request. Keys are scoped to the caller and remembered for 24 hours.
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 255
+      example: 6f1c0a52-2b7e-4a4e-9d3f-1d2a3b4c5d6e
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true    # the server answers 428 when it is missing
+      description: Current ETag of the order, as received from GET/POST/PATCH (strong ETag, e.g. "7").
+      schema:
+        type: string
+      example: '"7"'
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor from `page.nextCursor`. Do not construct or parse it.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9_-]{1,512}$'
+
+  headers:
+    Location:
+      description: Canonical URI of the order.
+      schema:
+        type: string
+        format: uri-reference
+    ETag:
+      description: Strong entity tag of the order's current version. Send it back in If-Match / If-None-Match.
+      schema:
+        type: string
+      example: '"7"'
+    RetryAfter:
+      description: Seconds to wait before retrying.
+      schema:
+        type: integer
+        minimum: 0
+    IdempotentReplayed:
+      description: Present with value `true` when the response is a replay of an earlier request with the same key.
+      schema:
+        type: string
+        const: 'true'
+
+  schemas:
+    DecimalString:
+      type: string
+      description: Base-10 decimal number encoded as a string to avoid binary floating-point loss.
+      pattern: '^-?\d{1,15}(\.\d{1,8})?$'
+      examples: ["185.20", "0.0001", "1000"]
+
+    Money:
+      type: object
+      required: [amount, currency]
+      additionalProperties: false
+      properties:
+        amount:
+          $ref: '#/components/schemas/DecimalString'
+        currency:
+          type: string
+          description: ISO 4217 alphabetic code.
+          pattern: '^[A-Z]{3}$'
+          examples: [EUR, USD, GBP]
+
+    Isin:
+      type: string
+      description: ISO 6166 International Securities Identification Number.
+      pattern: '^[A-Z]{2}[A-Z0-9]{9}[0-9]$'
+      examples: [US0378331005]
+
+    Side:
+      type: string
+      enum: [BUY, SELL]
+
+    OrderType:
+      type: string
+      enum: [MARKET, LIMIT]
+
+    OrderStatus:
+      type: string
+      description: |
+        Lifecycle status. Known values today: NEW, VALIDATED, ROUTED, PARTIALLY_FILLED, FILLED, CANCELLED, REJECTED.
+        This list WILL grow (e.g. PENDING_CANCEL). Clients must treat unknown values as "in progress / show raw".
+      x-extensible-enum: [NEW, VALIDATED, ROUTED, PARTIALLY_FILLED, FILLED, CANCELLED, REJECTED]
+      examples: [NEW]
+
+    CreateOrderRequest:
+      type: object
+      required: [isin, side, type, quantity]
+      additionalProperties: false   # unknown properties are rejected with 400
+      properties:
+        isin:
+          $ref: '#/components/schemas/Isin'
+        side:
+          $ref: '#/components/schemas/Side'
+        type:
+          $ref: '#/components/schemas/OrderType'
+        quantity:
+          type: string
+          description: Positive decimal string; fractional quantities allowed up to 6 decimals.
+          pattern: '^\d{1,9}(\.\d{1,6})?$'
+        limitPrice:
+          $ref: '#/components/schemas/Money'
+      # JSON Schema 2020-12 (OpenAPI 3.1) can express the cross-field rule directly:
+      if:
+        properties:
+          type: { const: LIMIT }
+      then:
+        required: [limitPrice]
+      else:
+        not:
+          required: [limitPrice]
+
+    OrderAmendment:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        quantity:
+          type: string
+          pattern: '^\d{1,9}(\.\d{1,6})?$'
+        limitPrice:
+          $ref: '#/components/schemas/Money'
+
+    Link:
+      type: object
+      required: [href]
+      properties:
+        href: { type: string, format: uri-reference }
+        method: { type: string }
+
+    Order:
+      type: object
+      required: [orderId, accountId, isin, side, type, quantity, status, createdAt]
+      properties:
+        orderId:
+          type: string
+          format: uuid
+        accountId:
+          type: string
+        isin:
+          $ref: '#/components/schemas/Isin'
+        side:
+          $ref: '#/components/schemas/Side'
+        type:
+          $ref: '#/components/schemas/OrderType'
+        quantity:
+          type: string
+        limitPrice:
+          $ref: '#/components/schemas/Money'
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        createdAt:
+          type: string
+          format: date-time
+          examples: ["2026-12-08T09:30:00Z"]
+        _links:
+          type: object
+          description: Actions currently available. `cancel` is present only while the order can be cancelled.
+          properties:
+            self: { $ref: '#/components/schemas/Link' }
+            cancel: { $ref: '#/components/schemas/Link' }
+
+    OrderPage:
+      type: object
+      required: [items, page]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+        page:
+          type: object
+          required: [limit, hasMore]
+          properties:
+            limit: { type: integer }
+            hasMore: { type: boolean }
+            nextCursor:
+              type: string
+              description: Absent on the last page.
+            next:
+              type: string
+              format: uri-reference
+
+    Problem:
+      type: object
+      description: RFC 9457 Problem Details. Additional extension members may appear and must be ignored if unknown.
+      properties:
+        type:
+          type: string
+          format: uri
+          description: Stable identifier of the problem kind. Dereferenceable to human documentation.
+          examples: ["https://api.acme-invest.example/problems/precondition-failed"]
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string, format: uri-reference }
+        traceId: { type: string }
+
+    ValidationProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            errors:
+              type: array
+              items:
+                type: object
+                properties:
+                  pointer:
+                    type: string
+                    description: JSON Pointer (as URI fragment) to the offending body property, e.g. "#/quantity".
+                  parameter:
+                    type: string
+                    description: Name of the offending query/path/header parameter.
+                  detail: { type: string }
+
+    BusinessProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            code:
+              type: string
+              description: Machine-readable reason. Known values include INSUFFICIENT_BUYING_POWER, MARKET_CLOSED, INSTRUMENT_NOT_TRADABLE.
+
+  responses:
+    BadRequest:
+      description: Malformed request, invalid field values, unknown properties, invalid cursor or ETag syntax.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ValidationProblem'
+          example:
+            type: https://api.acme-invest.example/problems/validation-error
+            title: Invalid request
+            status: 400
+            detail: The request body has invalid fields
+            instance: /v1/accounts/ACC-1/orders
+            errors:
+              - pointer: '#/quantity'
+                detail: must be a positive decimal string (fractional shares allowed)
+    Unauthorized:
+      description: Missing, expired or invalid access token.
+      headers:
+        WWW-Authenticate:
+          schema: { type: string }
+    Forbidden:
+      description: Token lacks the required scope, or does not grant access to this account.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: No such order for this caller (also returned for orders of other customers).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    StateConflict:
+      description: The order's current status does not allow the operation (e.g. it is FILLED).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PreconditionFailed:
+      description: If-Match does not match the current ETag. GET the order again, re-decide, retry.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PreconditionRequired:
+      description: If-Match header is mandatory for this operation.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    TooManyRequests:
+      description: Rate limit exceeded.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ServiceUnavailable:
+      description: A dependency is temporarily unavailable; nothing was executed. Retry with the same Idempotency-Key.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'

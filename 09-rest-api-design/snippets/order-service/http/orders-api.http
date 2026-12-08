@@ -1,0 +1,223 @@
+### Acme Invest Orders API: example exchanges (IntelliJ HTTP Client / VS Code REST Client format).
+### The commented blocks after each request show the expected response. Read them top to bottom: it is a story.
+
+@host = https://api.sandbox.acme-invest.example
+@token = {{$dotenv ACME_TOKEN}}
+
+### 1. Place a LIMIT order. Idempotency-Key is generated ONCE per user action, kept for retries.
+POST {{host}}/v1/accounts/ACC-1/orders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+Accept: application/json
+Idempotency-Key: 6f1c0a52-2b7e-4a4e-9d3f-1d2a3b4c5d6e
+
+{
+  "isin": "US0378331005",
+  "side": "BUY",
+  "type": "LIMIT",
+  "quantity": "10",
+  "limitPrice": { "amount": "185.20", "currency": "USD" }
+}
+
+# HTTP/1.1 201 Created
+# Location: https://api.sandbox.acme-invest.example/v1/orders/0b9d6f7e-3f7a-4c2e-9f1a-6a2f6d1c9e11
+# ETag: "0"
+# Content-Type: application/json
+#
+# {
+#   "orderId": "0b9d6f7e-3f7a-4c2e-9f1a-6a2f6d1c9e11",
+#   "accountId": "ACC-1",
+#   "isin": "US0378331005",
+#   "side": "BUY",
+#   "type": "LIMIT",
+#   "quantity": "10",
+#   "limitPrice": { "amount": "185.20", "currency": "USD" },
+#   "status": "NEW",
+#   "createdAt": "2026-12-08T09:30:00.123Z",
+#   "_links": {
+#     "self":   { "href": "/v1/orders/0b9d6f7e-3f7a-4c2e-9f1a-6a2f6d1c9e11", "method": "GET" },
+#     "cancel": { "href": "/v1/orders/0b9d6f7e-3f7a-4c2e-9f1a-6a2f6d1c9e11/cancel", "method": "POST" }
+#   }
+# }
+
+### 2. The mobile app timed out and retries: SAME key, SAME body -> original response replayed, no second order.
+POST {{host}}/v1/accounts/ACC-1/orders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+Idempotency-Key: 6f1c0a52-2b7e-4a4e-9d3f-1d2a3b4c5d6e
+
+{
+  "isin": "US0378331005",
+  "side": "BUY",
+  "type": "LIMIT",
+  "quantity": "10",
+  "limitPrice": { "amount": "185.20", "currency": "USD" }
+}
+
+# HTTP/1.1 201 Created
+# Idempotent-Replayed: true
+# Location: https://api.sandbox.acme-invest.example/v1/orders/0b9d6f7e-3f7a-4c2e-9f1a-6a2f6d1c9e11
+# ETag: "0"
+# (same body as above, byte for byte)
+
+### 3. Bug in a client: same key reused for a DIFFERENT order -> 422, nothing executed.
+POST {{host}}/v1/accounts/ACC-1/orders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+Idempotency-Key: 6f1c0a52-2b7e-4a4e-9d3f-1d2a3b4c5d6e
+
+{ "isin": "US0378331005", "side": "BUY", "type": "MARKET", "quantity": "1000" }
+
+# HTTP/1.1 422 Unprocessable Content
+# Content-Type: application/problem+json
+#
+# {
+#   "type": "https://api.acme-invest.example/problems/idempotency-key-reused",
+#   "title": "Idempotency-Key reused",
+#   "status": 422,
+#   "detail": "This Idempotency-Key was already used for a different request. Use a new key."
+# }
+
+### 4. Validation failure -> 400 Problem Details with one entry per field.
+POST {{host}}/v1/accounts/ACC-1/orders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+Idempotency-Key: 0d3c7a8e-9f5b-4c1d-8e2f-3a4b5c6d7e8f
+
+{ "isin": "APPLE", "side": "BUY", "type": "LIMIT", "quantity": 10.5 }
+
+# HTTP/1.1 400 Bad Request
+# Content-Type: application/problem+json
+#
+# {
+#   "type": "https://api.acme-invest.example/problems/validation-error",
+#   "title": "Invalid request",
+#   "status": 400,
+#   "detail": "The request body has invalid fields",
+#   "instance": "/v1/accounts/ACC-1/orders",
+#   "traceId": "6e0c63257de34c92bf9efcd03927272e",
+#   "errors": [
+#     { "pointer": "#/isin",                 "detail": "must be a 12-character ISIN" },
+#     { "pointer": "#/quantity",             "detail": "must be a positive decimal string (fractional shares allowed)" },
+#     { "pointer": "#/limitPriceConsistent", "detail": "limitPrice is required for LIMIT orders and forbidden for MARKET orders" }
+#   ]
+# }
+# Note: quantity 10.5 as a JSON number is coerced to the string "10.5" by Jackson's default leniency and
+# would pass the pattern; strict APIs disable that coercion. The point is the error SHAPE.
+
+### 5. Business rule rejection -> 422 with a machine-readable code (the request itself was fine).
+# HTTP/1.1 422 Unprocessable Content
+# Content-Type: application/problem+json
+#
+# {
+#   "type": "https://api.acme-invest.example/problems/business-rule-violation",
+#   "title": "Order rejected",
+#   "status": 422,
+#   "detail": "Buying power 1200.00 USD is lower than the estimated order value 1852.00 USD",
+#   "code": "INSUFFICIENT_BUYING_POWER",
+#   "instance": "/v1/accounts/ACC-1/orders"
+# }
+
+### 6. Read the order. Keep the ETag.
+GET {{host}}/v1/orders/0b9d6f7e-3f7a-4c2e-9f1a-6a2f6d1c9e11
+Authorization: Bearer {{token}}
+Accept: application/json
+
+# HTTP/1.1 200 OK
+# ETag: "2"
+# Cache-Control: no-cache, private
+# { ... "status": "ROUTED" ... }
+
+### 7. Poll cheaply: conditional GET. Unchanged -> 304, no body, almost no bandwidth.
+GET {{host}}/v1/orders/0b9d6f7e-3f7a-4c2e-9f1a-6a2f6d1c9e11
+Authorization: Bearer {{token}}
+If-None-Match: "2"
+
+# HTTP/1.1 304 Not Modified
+# ETag: "2"
+
+### 8. Amend the limit price with JSON Merge Patch + If-Match.
+PATCH {{host}}/v1/orders/0b9d6f7e-3f7a-4c2e-9f1a-6a2f6d1c9e11
+Authorization: Bearer {{token}}
+Content-Type: application/merge-patch+json
+If-Match: "2"
+
+{ "limitPrice": { "amount": "184.90", "currency": "USD" } }
+
+# HTTP/1.1 200 OK
+# ETag: "3"
+# { ... "limitPrice": { "amount": "184.90", "currency": "USD" } ... }
+
+### 9. Cancel with a STALE ETag: a partial fill arrived in between (version moved to 4) -> 412.
+POST {{host}}/v1/orders/0b9d6f7e-3f7a-4c2e-9f1a-6a2f6d1c9e11/cancel
+Authorization: Bearer {{token}}
+If-Match: "3"
+
+# HTTP/1.1 412 Precondition Failed
+# Content-Type: application/problem+json
+#
+# {
+#   "type": "https://api.acme-invest.example/problems/precondition-failed",
+#   "title": "Order has changed",
+#   "status": 412,
+#   "detail": "The order was modified since you last read it. Fetch it again and retry if still appropriate."
+# }
+
+### 10. Cancel without If-Match -> 428.
+POST {{host}}/v1/orders/0b9d6f7e-3f7a-4c2e-9f1a-6a2f6d1c9e11/cancel
+Authorization: Bearer {{token}}
+
+# HTTP/1.1 428 Precondition Required
+# Content-Type: application/problem+json
+
+### 11. Cancel with the fresh ETag. The order is at the market -> 202, final state comes later.
+POST {{host}}/v1/orders/0b9d6f7e-3f7a-4c2e-9f1a-6a2f6d1c9e11/cancel
+Authorization: Bearer {{token}}
+If-Match: "4"
+
+# HTTP/1.1 202 Accepted
+# Location: https://api.sandbox.acme-invest.example/v1/orders/0b9d6f7e-3f7a-4c2e-9f1a-6a2f6d1c9e11
+# Retry-After: 1
+# ETag: "5"
+# { ... "status": "PARTIALLY_FILLED", "_links": { "self": {...}, "cancel": {...} } ... }
+
+### 12. List with filter + cursor pagination.
+GET {{host}}/v1/accounts/ACC-1/orders?status=NEW&status=ROUTED&limit=2
+Authorization: Bearer {{token}}
+
+# HTTP/1.1 200 OK
+# {
+#   "items": [ { ... }, { ... } ],
+#   "page": {
+#     "limit": 2,
+#     "hasMore": true,
+#     "nextCursor": "MjAyNi0xMi0wOFQwOTozMDowMC4xMjNafDBiOWQ2Zjdl...",
+#     "next": "https://api.sandbox.acme-invest.example/v1/accounts/ACC-1/orders?status=NEW&status=ROUTED&limit=2&cursor=MjAy..."
+#   }
+# }
+
+### 13. Next page: same filters + the cursor, verbatim.
+GET {{host}}/v1/accounts/ACC-1/orders?status=NEW&status=ROUTED&limit=2&cursor=MjAyNi0xMi0wOFQwOTozMDowMC4xMjNafDBiOWQ2Zjdl
+Authorization: Bearer {{token}}
+
+### 14. Someone else's account -> 403 (scope ok, object not ok: BOLA protection).
+GET {{host}}/v1/accounts/ACC-999/orders
+Authorization: Bearer {{token}}
+
+# HTTP/1.1 403 Forbidden
+# Content-Type: application/problem+json
+
+### 15. Rate limited at the gateway -> 429 + Retry-After.
+# HTTP/1.1 429 Too Many Requests
+# Retry-After: 2
+# Content-Type: application/problem+json
+# { "type": "https://api.acme-invest.example/problems/rate-limited", "title": "Too many requests", "status": 429 }
+
+### 16. Deprecated endpoint (old v0 search): Deprecation (RFC 9745) + Sunset (RFC 8594) + link to the migration guide.
+GET {{host}}/v0/orders/search?account=ACC-1
+Authorization: Bearer {{token}}
+
+# HTTP/1.1 200 OK
+# Deprecation: @1767225600
+# Sunset: Wed, 30 Jun 2027 23:59:59 GMT
+# Link: <https://developer.acme-invest.example/migrations/orders-v1>; rel="deprecation"; type="text/html"

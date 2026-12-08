@@ -60,6 +60,27 @@ Money is always `BigDecimal` plus an ISO 4217 currency.
 4. **Design rounds:** 07, with 14, 08 and 10 as supporting material.
 5. **How you work:** 12, 13, 15, 17.
 
+## What has been run and what has not
+
+- **Run and checked:** every solution in `16-coding-interview-drills` (`verify.sh`), every snippet in
+  `01-java-modern-syntax` (`snippets/verify.sh`), the SQL in `05-aurora-sql` (against PostgreSQL 16),
+  the Git scripts in `15-git-flow-and-delivery`, and the plain-Java domain classes across the repo.
+- **Written against the documented APIs but not built:** snippets that depend on Spring, Kafka,
+  the AWS SDK, JPA or test libraries. Treat them as reference implementations and build them in a
+  real project before relying on a detail. Dependency versions in the `pom.xml` / Gradle files are
+  starting points to check.
+
+## Deliberate differences between directories
+
+Some directories solve the same problem in different ways on purpose, so both can be compared:
+
+- `03-kafka-event-driven` shows the order saga **orchestrated** (command and reply topics), while
+  `07-system-design/designs/01-order-placement.md` shows it **choreographed** (portfolio-service
+  publishes reservation results on `positions.v1`).
+- `02-spring-architecture-mvc-vs-hexagonal` implements one use case both layered and hexagonal.
+- Idempotency appears as an API filter (`09`), a Spring Boot starter with AOP (`11`), a database
+  constraint (`05`, `14`) and a DynamoDB conditional write (`04`).
+
 ## Conventions
 
 Java 21, Spring Boot 3.x, constructor injection, base package `com.acme.invest`.

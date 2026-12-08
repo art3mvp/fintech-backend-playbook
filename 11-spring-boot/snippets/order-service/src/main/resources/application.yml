@@ -1,0 +1,191 @@
+# order-service configuration. One file, several YAML documents separated by '---'.
+# Document 1 = defaults for every environment. Later documents are activated by profile and
+# OVERRIDE the defaults. Precedence reminder (highest wins): command-line args > SPRING_APPLICATION_JSON
+# > OS env vars > profile-specific files/documents > application.yml defaults.
+# Twelve-factor: environment-specific VALUES come from env vars / Parameter Store / Secrets Manager,
+# not from new profiles per environment. Profiles switch BEHAVIOUR (local tooling, structured logs).
+
+spring:
+  application:
+    name: order-service
+  threads:
+    virtual:
+      enabled: true              # Java 21+: Tomcat requests, @Async, @Scheduled, @KafkaListener on virtual threads
+  main:
+    keep-alive: true             # with virtual threads only (daemon threads), keep the JVM alive e.g. for a pure consumer app
+  lifecycle:
+    timeout-per-shutdown-phase: 25s   # must be < Kubernetes terminationGracePeriodSeconds (default 30s)
+
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/orders}
+    username: ${DB_USERNAME:orders}
+    password: ${DB_PASSWORD:orders}
+    hikari:
+      maximum-pool-size: 20      # the REAL concurrency limit for DB work once threads are virtual
+      connection-timeout: 2s     # fail fast instead of queueing forever when the pool is exhausted
+  jpa:
+    open-in-view: false          # Boot defaults to true (with a warning). false = no lazy loading in controllers/JSON
+    hibernate:
+      ddl-auto: validate         # schema owned by Flyway; Hibernate only checks it matches the entities
+    properties:
+      hibernate:
+        jdbc.time_zone: UTC
+  flyway:
+    enabled: true
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      properties:
+        enable.idempotence: true
+        spring.json.add.type.headers: false      # contract is the JSON schema, not our Java class names
+    consumer:
+      group-id: order-service
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # ErrorHandlingDeserializer: a poison message becomes an error for the error handler/DLT
+      # instead of an endless deserialization loop inside poll().
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JsonDeserializer
+        spring.json.value.default.type: com.acme.invest.order.app.ExecutionEventV1
+        spring.json.use.type.headers: false
+        spring.json.trusted.packages: com.acme.invest.order.app
+
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${JWT_ISSUER_URI:https://auth.acme-invest.example/realms/retail}
+          audiences: order-service           # reject tokens minted for other APIs
+
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: false      # tolerant reader: new fields from producers must not break us
+    default-property-inclusion: non_null
+
+server:
+  shutdown: graceful            # default since Boot 3.4; explicit for readers
+  tomcat:
+    mbeanregistry:
+      enabled: true             # Tomcat metrics in Micrometer
+
+management:
+  server:
+    port: 8081                  # actuator on a separate port, not routed by the public load balancer
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true           # /actuator/health/liveness and /readiness (auto-enabled on Kubernetes)
+      show-details: never
+  tracing:
+    sampling:
+      probability: 0.1
+
+acme:
+  orders:
+    supported-currencies: [EUR, USD, GBP]
+    market-orders-enabled: true
+    quote-max-age: 2s
+    limit-order-ttl: 24h
+    expiry-cron: "0 */5 * * * *"           # Spring cron: 6 fields, seconds first
+    limits:
+      max-notional-per-order: 250000.00
+      max-open-orders-per-account: 200
+    pricing:
+      base-url: ${PRICING_BASE_URL:http://pricing-service:8080}
+      connect-timeout: 500ms
+      read-timeout: 1s
+  idempotency:
+    default-ttl: 24h
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:}
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      pricing:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 50
+        minimum-number-of-calls: 20
+        failure-rate-threshold: 50
+        slow-call-duration-threshold: 800ms
+        slow-call-rate-threshold: 50
+        wait-duration-in-open-state: 10s
+        permitted-number-of-calls-in-half-open-state: 5
+        ignore-exceptions:
+          - org.springframework.web.client.HttpClientErrorException   # a 404 for an unknown ISIN is not an outage
+  retry:
+    instances:
+      pricing:
+        max-attempts: 2                     # total attempts, including the first one
+        wait-duration: 100ms
+        retry-exceptions:
+          - org.springframework.web.client.ResourceAccessException    # I/O errors and timeouts
+          - org.springframework.web.client.HttpServerErrorException   # 5xx
+        ignore-exceptions:
+          - io.github.resilience4j.circuitbreaker.CallNotPermittedException  # breaker open: fail fast
+
+logging:
+  level:
+    org.hibernate.SQL: warn
+
+---
+spring:
+  config:
+    activate:
+      on-profile: local
+  docker:
+    compose:
+      enabled: true             # spring-boot-docker-compose (if on the classpath) starts compose.yaml services
+logging:
+  level:
+    org.hibernate.SQL: debug
+    org.springframework.security: debug
+acme:
+  cors:
+    allowed-origins: http://localhost:5173
+
+---
+spring:
+  config:
+    activate:
+      on-profile: prod
+    # Spring Cloud AWS 3.x ConfigData imports. Credentials come from the default AWS chain
+    # (EKS Pod Identity / IRSA / ECS task role), never from properties.
+    #  - Secrets Manager: the secret is JSON {"username": "...", "password": "..."}; ?prefix= maps it to
+    #    spring.datasource.username / spring.datasource.password. IAM: secretsmanager:GetSecretValue.
+    #  - Parameter Store: every parameter under the path becomes a property named after the remaining
+    #    path segment, e.g. /acme/order-service/prod/acme.orders.limits.max-notional-per-order.
+    #    IAM: ssm:GetParametersByPath (+ kms:Decrypt for SecureString).
+    # Without "optional:" startup FAILS if the secret is missing - intended in prod.
+    import:
+      - aws-secretsmanager:/acme/prod/order-service/db?prefix=spring.datasource.
+      - aws-parameterstore:/acme/order-service/prod/
+logging:
+  structured:
+    format:
+      console: ecs              # Boot 3.4+: JSON logs (ecs | logstash | gelf) for the log pipeline
+management:
+  tracing:
+    sampling:
+      probability: 0.05
+
+---
+spring:
+  config:
+    activate:
+      on-profile: test
+acme:
+  scheduling:
+    enabled: false              # no background jobs racing the integration tests
+  orders:
+    pricing:
+      base-url: http://localhost:65535   # never called: PricingGateway is mocked

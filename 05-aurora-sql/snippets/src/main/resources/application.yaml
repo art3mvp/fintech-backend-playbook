@@ -1,0 +1,70 @@
+# portfolio-service / order-service datasource settings for Aurora PostgreSQL.
+# Endpoints come from the environment (Secrets Manager / Parameter Store via ECS/EKS injection).
+spring:
+  application:
+    name: portfolio-service
+
+  jpa:
+    open-in-view: false            # no lazy loading from controllers/serialisers; connection released at tx end
+    hibernate:
+      ddl-auto: validate           # Flyway owns the schema; Hibernate only checks it matches
+    properties:
+      hibernate:
+        jdbc:
+          batch_size: 50           # group INSERT/UPDATE statements into JDBC batches
+          time_zone: UTC
+        order_inserts: true        # sort statements by entity so batches are not broken up
+        order_updates: true
+        default_batch_fetch_size: 50   # lazy collections/proxies load in IN (...) batches: N+1 -> N/50+1
+        query:
+          fail_on_pagination_over_collection_fetch: true   # never paginate a JOIN FETCH in memory
+
+  flyway:
+    locations: classpath:db/migration
+    postgresql:
+      transactional-lock: false    # required for CREATE INDEX CONCURRENTLY migrations (V3, V5)
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+
+acme:
+  datasource:
+    # Aurora CLUSTER endpoint: always points at the current writer (DNS flips on failover).
+    writer:
+      jdbc-url: jdbc:postgresql://${DB_WRITER_HOST}:5432/acme?ApplicationName=${spring.application.name}&reWriteBatchedInserts=true
+      username: ${DB_USERNAME}
+      password: ${DB_PASSWORD}
+      pool-name: writer
+      maximum-pool-size: 10        # see README "HikariCP sizing": small, fixed, multiplied by pod count
+      minimum-idle: 10             # fixed-size pool: no ramp-up latency under burst
+      connection-timeout: 3000     # ms to wait for a free connection before failing the request
+      max-lifetime: 600000         # ms; rotate connections (also re-resolves DNS after failover)
+      keepalive-time: 60000        # ms; keep idle connections alive through NAT/firewalls
+      leak-detection-threshold: 20000   # ms; log a stack trace if a connection is held this long
+      auto-commit: true
+    # Aurora READER endpoint: DNS round-robin across replicas, per connection.
+    reader:
+      jdbc-url: jdbc:postgresql://${DB_READER_HOST}:5432/acme?ApplicationName=${spring.application.name}-ro
+      username: ${DB_USERNAME}
+      password: ${DB_PASSWORD}
+      pool-name: reader
+      maximum-pool-size: 10
+      minimum-idle: 10
+      connection-timeout: 3000
+      max-lifetime: 300000         # shorter: spread connections across replicas over time
+      keepalive-time: 60000
+
+  outbox:
+    poller:
+      enabled: true
+      delay-ms: 200
+
+# Note on DNS: after an Aurora failover the cluster endpoint is repointed through DNS. The JVM
+# must not cache DNS forever (networkaddress.cache.ttl in java.security, or
+# -Dsun.net.inetaddr.ttl). Check the current AWS guidance for the recommended TTL.
